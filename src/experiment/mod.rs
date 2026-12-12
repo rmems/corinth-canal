@@ -10,5 +10,5 @@ pub mod schema;
 
 pub use schema::{
     ExperimentBundle, ExperimentManifest, ExperimentMetrics, ExperimentSummary, ExperimentWarning,
-    ModelAdapterConfig, RunEntry, RunMatrix, WraparoundStats,
+    LatentFiringRateMetadata, ModelAdapterConfig, RunEntry, RunMatrix, WraparoundStats,
 };

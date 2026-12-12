@@ -13,6 +13,7 @@ use corinth_canal::{
     SnnDualLatentCalibrator, SnnLatentCsvExporter, TelemetryFunnel,
 };
 
+use super::CPU_SMOKE_SNN_STEPS_PER_TICK;
 use super::domain::SpikenautDomain;
 use super::smoke_artifacts::{SmokePaths, smoke_manifest, write_smoke_summary};
 
@@ -124,7 +125,7 @@ impl SmokeEngine {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
         const THRESHOLDS: [f32; 4] = [1.0, 5.0, 1.0, 5.0];
         Ok(Self {
-            funnel: TelemetryFunnel::new(THRESHOLDS, 8),
+            funnel: TelemetryFunnel::new(THRESHOLDS, CPU_SMOKE_SNN_STEPS_PER_TICK),
             projector: Projector::new(ProjectionMode::SpikingTernary),
             router: Router::load_with_mode("", 8, 2, RoutingMode::StubUniform)?,
             calibrator: SnnDualLatentCalibrator::new(SaaqUpdateRule::SaaqV1_5SqrtRate),
@@ -177,8 +178,7 @@ fn write_smoke_tick_rows<W: Write>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (tick, snap) in rows.iter().enumerate() {
         let mut replay_snap = snap.clone();
-        // Match telemetry_snapshot_for_tick so smoke and CSV campaigns use the
-        // same elapsed-time basis while the source CSV keeps its timestamps.
+        // Match the CSV campaign's tick-index join key and nominal clock.
         replay_snap.timestamp_ms = tick as u64 + 1;
         process_smoke_tick(engine, exporter, tick_writer, tick, &replay_snap, metrics)?;
     }
