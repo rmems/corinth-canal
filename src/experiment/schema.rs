@@ -459,8 +459,8 @@ fn names_grok_1(model_id_or_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExperimentManifest, ExperimentMetrics, ExperimentSummary, RunEntry, RunMatrix,
-        WraparoundStats,
+        ExperimentManifest, ExperimentMetrics, ExperimentSummary, LatentFiringRateMetadata,
+        RunEntry, RunMatrix, WraparoundStats,
     };
 
     fn sample_run(run_id: &str, model_family: &str, model_id_or_path: &str) -> RunEntry {
@@ -875,6 +875,15 @@ mod tests {
         let parsed: ExperimentManifest =
             serde_json::from_value(json).expect("old manifest without the field");
         assert_eq!(parsed.input_drive_gain, None);
+    }
+
+    #[test]
+    fn experiment_manifest_round_trips_latent_firing_rate() {
+        let mut manifest = sample_manifest(None, None);
+        manifest.latent_firing_rate = Some(LatentFiringRateMetadata::legacy_tick_index(8));
+        let json = serde_json::to_value(&manifest).expect("serialize manifest");
+        let parsed: ExperimentManifest = serde_json::from_value(json).expect("read manifest");
+        assert_eq!(parsed.latent_firing_rate, manifest.latent_firing_rate);
     }
 
     #[test]
