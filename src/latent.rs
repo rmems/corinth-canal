@@ -19,6 +19,9 @@ pub enum SaaqUpdateRule {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SnnLatentSnapshot {
     pub timestamp_ms: u64,
+    /// Hidden spikes summed across all observed steps, divided by population
+    /// size and the timestamp-derived interval in seconds. In the calibration
+    /// examples the interval is a nominal 1 ms from consecutive tick indices.
     pub avg_pop_firing_rate_hz: f32,
     pub membrane_dv_dt: f32,
     pub routing_entropy: f32,

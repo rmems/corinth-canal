@@ -23,6 +23,8 @@ mod smoke;
 mod smoke_artifacts;
 mod timestamp;
 
+const CPU_SMOKE_SNN_STEPS_PER_TICK: usize = 8;
+
 // Re-exports are consumed by the #[path] integration test and by callers that
 // only need a subset of the facade. The ingest example uses a narrower set.
 #[allow(unused_imports)]

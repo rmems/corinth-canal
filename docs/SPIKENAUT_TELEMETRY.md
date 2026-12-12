@@ -140,10 +140,14 @@ GPU campaign replay of a file named `spikenaut_gpu.csv` gets the same
 ## Dual-SAAQ smoke
 
 `--smoke` runs `SnnDualLatentCalibrator` on the CPU funnel + projector +
-`RoutingMode::StubUniform` router (no CUDA, no checkpoint). The smoke loop
-uses consecutive tick timestamps, matching CSV campaign replay. The canonical
-CSV keeps the source timestamps or ordinals for provenance. Smoke writes the
-usual validation files:
+`RoutingMode::StubUniform` router (no CUDA, no checkpoint). The latent CSV's
+`timestamp_ms` is the one-based tick join key, which the calibrator treats as a
+nominal 1 ms clock. The canonical input CSV keeps the source timestamps or
+ordinals for provenance. Smoke sums spikes across eight SNN steps per tick.
+The GPU campaign sums over one step. The
+[legacy firing-rate scale](RUN_PROFILES.md#legacy-firing-rate-scale) and
+step count are recorded in each run manifest. Smoke writes the usual
+validation files:
 
 - `tick_telemetry.txt`
 - `latent_telemetry.csv` (legacy + v1.5 columns)

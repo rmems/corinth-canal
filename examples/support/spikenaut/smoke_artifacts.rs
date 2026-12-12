@@ -3,8 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
-use corinth_canal::{ExperimentManifest, ExperimentMetrics, ExperimentSummary};
+use corinth_canal::{
+    ExperimentManifest, ExperimentMetrics, ExperimentSummary, experiment::LatentFiringRateMetadata,
+};
 
+use super::CPU_SMOKE_SNN_STEPS_PER_TICK;
 use super::domain::SpikenautDomain;
 use super::timestamp::format_system_time_rfc3339_utc;
 
@@ -73,6 +76,9 @@ fn smoke_manifest_identity(
         saaq_rule: "SaaqV1_5SqrtRate".to_owned(),
         saaq_primary_rule: "SaaqV1_5SqrtRate".to_owned(),
         saaq_dual_emit: true,
+        latent_firing_rate: Some(LatentFiringRateMetadata::legacy_tick_index(
+            CPU_SMOKE_SNN_STEPS_PER_TICK,
+        )),
         telemetry_source: format!("csv_{}", domain.source_slug()),
         telemetry_csv_path: None,
         telemetry_row_count: Some(ticks),

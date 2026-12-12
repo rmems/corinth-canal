@@ -9,6 +9,33 @@ use crate::error::{HybridError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Interpretation of `avg_pop_firing_rate_hz` in a run's latent CSV.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatentFiringRateMetadata {
+    /// Origin of the time used in the denominator.
+    pub time_basis: String,
+    /// Milliseconds attributed to one tick by that time basis.
+    pub nominal_tick_ms: u64,
+    /// Number of SNN steps contributing spikes to each tick.
+    pub snn_steps_per_tick: usize,
+    /// How the spike counts from those steps are combined.
+    pub aggregation: String,
+}
+
+impl LatentFiringRateMetadata {
+    /// Both calibration runners use consecutive tick indices as their clock.
+    /// They sum hidden spikes across steps before dividing by population size
+    /// and one nominal millisecond per tick.
+    pub fn legacy_tick_index(snn_steps_per_tick: usize) -> Self {
+        Self {
+            time_basis: "synthetic_tick_index".to_owned(),
+            nominal_tick_ms: 1,
+            snn_steps_per_tick,
+            aggregation: "sum_hidden_spikes_over_steps".to_owned(),
+        }
+    }
+}
+
 /// Top-level manifest for a single SAAQ experiment run.
 ///
 /// Emitted as `run_manifest.json` inside every run directory.
@@ -45,6 +72,9 @@ pub struct ExperimentManifest {
     pub saaq_rule: String,
     pub saaq_primary_rule: String,
     pub saaq_dual_emit: bool,
+    /// Absent on historical runs whose firing-rate basis was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_firing_rate: Option<LatentFiringRateMetadata>,
 
     pub telemetry_source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,8 +459,8 @@ fn names_grok_1(model_id_or_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExperimentManifest, ExperimentMetrics, ExperimentSummary, RunEntry, RunMatrix,
-        WraparoundStats,
+        ExperimentManifest, ExperimentMetrics, ExperimentSummary, LatentFiringRateMetadata,
+        RunEntry, RunMatrix, WraparoundStats,
     };
 
     fn sample_run(run_id: &str, model_family: &str, model_id_or_path: &str) -> RunEntry {
@@ -704,6 +734,7 @@ mod tests {
             saaq_rule: "SaaqV1_5SqrtRate".into(),
             saaq_primary_rule: "SaaqV1_5SqrtRate".into(),
             saaq_dual_emit: true,
+            latent_firing_rate: None,
             telemetry_source: "synthetic".into(),
             telemetry_csv_path: None,
             telemetry_row_count: None,
@@ -844,5 +875,24 @@ mod tests {
         let parsed: ExperimentManifest =
             serde_json::from_value(json).expect("old manifest without the field");
         assert_eq!(parsed.input_drive_gain, None);
+    }
+
+    #[test]
+    fn experiment_manifest_round_trips_latent_firing_rate() {
+        let mut manifest = sample_manifest(None, None);
+        manifest.latent_firing_rate = Some(LatentFiringRateMetadata::legacy_tick_index(8));
+        let json = serde_json::to_value(&manifest).expect("serialize manifest");
+        let parsed: ExperimentManifest = serde_json::from_value(json).expect("read manifest");
+        assert_eq!(parsed.latent_firing_rate, manifest.latent_firing_rate);
+    }
+
+    #[test]
+    fn experiment_manifest_without_latent_firing_rate_stays_unknown() {
+        let manifest = sample_manifest(None, None);
+        let json = serde_json::to_value(&manifest).expect("serialize manifest");
+        assert!(json.get("latent_firing_rate").is_none());
+        let parsed: ExperimentManifest =
+            serde_json::from_value(json).expect("old manifest without firing-rate metadata");
+        assert_eq!(parsed.latent_firing_rate, None);
     }
 }

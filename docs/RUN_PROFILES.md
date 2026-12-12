@@ -50,6 +50,35 @@ The latent telemetry CSV includes both SAAQ trajectories via
 - explicit legacy trajectory columns
 - explicit v1.5 trajectory columns
 
+### Legacy firing-rate scale
+
+In both the GPU calibration runner and Spikenaut CPU smoke,
+`latent_telemetry.csv` uses the one-based tick index as `timestamp_ms` to join
+with `tick_telemetry.txt`. The calibrator assigns one nominal millisecond per
+tick, including the first. Source sample intervals and host elapsed times
+are independent of this clock.
+
+The legacy `avg_pop_firing_rate_hz` column is
+`1000 × hidden spikes summed across steps / 2048`. At equal activity per step,
+the value scales linearly with the number of steps per tick. The GPU runner
+contributes one step and CPU smoke contributes eight. These values are on a
+nominal tick scale. Divide the column by `1000 × snn_steps_per_tick` to get the
+mean fraction of neurons active per step. Converting that fraction to physical
+Hz requires an independently established duration per SNN step.
+
+Both writers record the following in the optional `latent_firing_rate` object
+in `run_manifest.json`:
+
+| Field | Value |
+|---|---|
+| `time_basis` | `synthetic_tick_index` |
+| `nominal_tick_ms` | `1` |
+| `snn_steps_per_tick` | `1` for GPU calibration, `8` for Spikenaut CPU smoke |
+| `aggregation` | `sum_hidden_spikes_over_steps` |
+
+When this object is absent in older manifests, the basis and step count were
+unrecorded.
+
 ### Operational notes
 
 - `TICKS=0` with `TELEMETRY_SOURCE=csv` uses the full CSV row count so corpus

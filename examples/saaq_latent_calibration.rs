@@ -4,7 +4,7 @@ mod support;
 use corinth_canal::{
     ExperimentManifest, ExperimentMetrics, ExperimentSummary, FunnelActivity, SaaqUpdateRule,
     SnnDualLatentCalibrator, SnnLatentCsvExporter,
-    experiment::{WraparoundStats, artifact_io},
+    experiment::{LatentFiringRateMetadata, WraparoundStats, artifact_io},
     gpu::GpuAccelerator,
     model::Model,
 };
@@ -19,6 +19,10 @@ use support::{
     observability::{self, CommandObserver, SafeDiagnosticData},
     prompt_embedding_for_validation, telemetry_snapshot_for_tick,
 };
+
+// The validation loop calls tick_gpu_temporal once and records one step of
+// hidden spikes per latent row.
+const SNN_STEPS_PER_TICK: usize = 1;
 
 /// Row buffered in-memory during a sweep, flushed once at end-of-`main`
 /// into `artifacts/index.csv`. Append-only by construction: every row is
@@ -370,7 +374,7 @@ fn run_validation(
     }
     let routing_csv_path = run_dir.join("snn_gpu_routing_telemetry.csv");
 
-    let mut config = default_spiking_model_config(ctx.spec.path.clone(), 1);
+    let mut config = default_spiking_model_config(ctx.spec.path.clone(), SNN_STEPS_PER_TICK);
     config.model_family = ctx.model_family_override.or(ctx.spec.family);
     config.gpu_routing_telemetry_path = Some(routing_csv_path.clone());
     // Precedence: ROUTING_MODE env > lineup routing_mode > ModelConfig default.
@@ -681,6 +685,9 @@ fn build_manifest(
         saaq_rule: saaq_rule_label(saaq_rule).to_owned(),
         saaq_primary_rule: saaq_rule_label(saaq_rule).to_owned(),
         saaq_dual_emit: true,
+        latent_firing_rate: Some(LatentFiringRateMetadata::legacy_tick_index(
+            SNN_STEPS_PER_TICK,
+        )),
         validation_status: validation_status.to_owned(),
         error,
         telemetry_source: ctx.resolved.source_label.clone(),
@@ -1167,4 +1174,64 @@ fn format_local_timestamp_compact() -> String {
 
     let (year, month, day, hour, minute, second) = artifact_io::civil_from_unix_secs(secs as i64);
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_validation_manifest_records_single_step_legacy_scale() {
+        let spec = ValidationModelSpec {
+            slug: "stub_olmoe".to_owned(),
+            family: None,
+            path: String::new(),
+            routing_mode: None,
+        };
+        let resolved = support::resolve_telemetry_from(TelemetrySource::Synthetic, PathBuf::new());
+        let ctx = RunContext {
+            spec: &spec,
+            prompt_profile: "test",
+            prompt_text: "test",
+            ticks: 1,
+            repeat_idx: 0,
+            repeat_count: 1,
+            resolved: &resolved,
+            run_id: "test".to_owned(),
+            output_root: PathBuf::new(),
+            model_family_override: None,
+            routing_mode_override: None,
+            projection_mode_override: None,
+            saaq_rule: SaaqUpdateRule::SaaqV1_5SqrtRate,
+            run_tag: None,
+            lineup_declared_count: None,
+            lineup_resolved_count: None,
+            input_drive_gain: 32.0,
+        };
+        // Model construction with an empty path uses a synthetic router and
+        // does not open a checkpoint or initialize a GPU.
+        let config = default_spiking_model_config(spec.path.clone(), SNN_STEPS_PER_TICK);
+        let model = Model::new(config.clone()).expect("model without a checkpoint");
+        let manifest = build_manifest(
+            &ctx,
+            &config,
+            &model,
+            Path::new("test"),
+            "test",
+            ctx.saaq_rule,
+            "completed",
+            None,
+            Vec::new(),
+        );
+        let json = serde_json::to_value(manifest).expect("serialize GPU validation manifest");
+        assert_eq!(
+            json["latent_firing_rate"],
+            serde_json::json!({
+                "time_basis": "synthetic_tick_index",
+                "nominal_tick_ms": 1,
+                "snn_steps_per_tick": 1,
+                "aggregation": "sum_hidden_spikes_over_steps"
+            })
+        );
+    }
 }
