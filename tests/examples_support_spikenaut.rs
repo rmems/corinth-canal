@@ -389,25 +389,41 @@ fn assert_smoke_manifest(manifest: &corinth_canal::ExperimentManifest, output_ro
         "created_at must be RFC3339 UTC, got {}",
         manifest.created_at
     );
-    let parsed: corinth_canal::ExperimentManifest = serde_json::from_str(
-        &std::fs::read_to_string(PathBuf::from(&manifest.run_dir).join("run_manifest.json"))
-            .unwrap(),
-    )
-    .unwrap();
+    let content =
+        std::fs::read_to_string(PathBuf::from(&manifest.run_dir).join("run_manifest.json"))
+            .unwrap();
+    let parsed: corinth_canal::ExperimentManifest = serde_json::from_str(&content).unwrap();
     assert!(parsed.saaq_dual_emit);
+    let json: serde_json::Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(
+        json["latent_firing_rate"],
+        serde_json::json!({
+            "time_basis": "synthetic_tick_index",
+            "nominal_tick_ms": 1,
+            "snn_steps_per_tick": 8,
+            "aggregation": "sum_hidden_spikes_over_steps"
+        })
+    );
 }
 
 fn assert_dual_saaq_latent(run_dir: &Path, expected_rows: usize) {
     let latent = std::fs::read_to_string(run_dir.join("latent_telemetry.csv")).unwrap();
     let mut lines = latent.lines();
-    let header = lines.next().unwrap();
-    assert!(header.contains("saaq_delta_q_legacy_target"));
-    assert!(header.contains("saaq_delta_q_v15_target"));
+    assert_eq!(
+        lines.next().unwrap(),
+        concat!(
+            "timestamp_ms,avg_pop_firing_rate_hz,membrane_dv_dt,routing_entropy,",
+            "saaq_delta_q_prev,saaq_delta_q_target,gpu_temp_c,gpu_power_w,",
+            "cpu_tctl_c,cpu_package_power_w,saaq_delta_q_legacy_prev,",
+            "saaq_delta_q_legacy_target,saaq_delta_q_v15_prev,saaq_delta_q_v15_target"
+        )
+    );
     let data_rows: Vec<&str> = lines.filter(|line| !line.is_empty()).collect();
     assert_eq!(data_rows.len(), expected_rows);
-    for row in data_rows {
+    for (index, row) in data_rows.iter().enumerate() {
         let cols: Vec<&str> = row.split(',').collect();
         assert_eq!(cols.len(), 14);
+        assert_eq!(cols[0].parse::<usize>().unwrap(), index + 1);
         assert!(cols[10].parse::<f32>().is_ok());
         assert!(cols[11].parse::<f32>().is_ok());
         assert!(cols[12].parse::<f32>().is_ok());

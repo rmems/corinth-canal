@@ -77,6 +77,16 @@ This simplifies to approximately:
 which matches the Rust `SaaqV1_5SqrtRate` implementation after coefficient
 rounding (`0.0573`, `0.496`).
 
+### Firing-rate scale and update cadence
+
+Both rules consume the emitted column directly. For current GPU calibration
+and Spikenaut CPU smoke, see the
+[legacy firing-rate scale](RUN_PROFILES.md#legacy-firing-rate-scale).
+`/ 24.0` and `0.0573` are retained for the existing input and `0.496` is
+applied once per observation, as before. A change in rate units or observation
+cadence requires checking the coefficients against a new baseline before
+using the resulting Δq values for calibration or τ-map export.
+
 ## Key differences
 
 | Aspect | SAAQ 1.0 (`LegacyV1_0`) | SAAQ 1.5 (`SaaqV1_5SqrtRate`) |
