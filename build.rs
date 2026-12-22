@@ -4,16 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// Myelin ships its kernels in the crate archive. Ask Cargo for the source
-// path so source replacement (e.g. cargo vendor) still works. Running metadata
-// on Corinth would require cached dev-dependencies even for a library build.
-fn myelin_sources(out_dir: &Path) -> PathBuf {
-    // A one-off cargo --config source replacement is invisible to nested Cargo.
-    println!("cargo:rerun-if-env-changed=CORINTH_MYELIN_CU_DIR");
-    if let Some(dir) = env::var_os("CORINTH_MYELIN_CU_DIR") {
-        return PathBuf::from(dir);
-    }
-
+// Running metadata on Corinth would require cached dev-dependencies even for
+// a library build. Give the lookup its own workspace under OUT_DIR.
+fn write_myelin_manifest(out_dir: &Path) -> PathBuf {
     let probe = out_dir.join("myelin-sources");
     fs::create_dir_all(probe.join("src")).expect("create Myelin metadata directory");
     fs::write(probe.join("src/lib.rs"), "").expect("create metadata target");
@@ -37,6 +30,16 @@ myelin-accelerator = { version = "=0.2.0", default-features = false }
 "#,
     )
     .expect("write Myelin metadata manifest");
+    manifest
+}
+
+// Ask Cargo where it unpacked the pinned crate, respecting source replacement.
+fn myelin_sources(out_dir: &Path) -> PathBuf {
+    // A one-off cargo --config source replacement is invisible to nested Cargo.
+    println!("cargo:rerun-if-env-changed=CORINTH_MYELIN_CU_DIR");
+    if let Some(dir) = env::var_os("CORINTH_MYELIN_CU_DIR") {
+        return PathBuf::from(dir);
+    }
 
     let output = Command::new(env::var_os("CARGO").expect("Cargo executable"))
         .args([
@@ -47,7 +50,7 @@ myelin-accelerator = { version = "=0.2.0", default-features = false }
             &env::var("TARGET").unwrap(),
         ])
         .arg("--manifest-path")
-        .arg(manifest)
+        .arg(write_myelin_manifest(out_dir))
         .output()
         .expect("run cargo metadata for Myelin CUDA sources");
     assert!(
