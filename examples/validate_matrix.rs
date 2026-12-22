@@ -10,59 +10,29 @@
 //!
 //! Exits with code 0 on success, 1 on validation failure.
 
-use corinth_canal::RunMatrix;
+#[path = "support/matrix_cli.rs"]
+mod matrix_cli;
+
 use std::env;
-use std::fs;
-use std::process;
+use std::process::ExitCode;
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() != 2 {
+fn main() -> ExitCode {
+    // The executable name is discarded. The remaining argument is a plan path.
+    let args: Vec<_> = env::args().skip(1).collect(); // nosemgrep: rust.lang.security.args.args
+    let [path] = args.as_slice() else {
         eprintln!("Usage: validate_matrix <path/to/matrix.toml>");
-        process::exit(1);
-    }
-
-    let path = &args[1];
-    let contents = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Error reading '{}': {}", path, e);
-            process::exit(1);
-        }
+        return ExitCode::FAILURE;
     };
+    matrix_cli::report(validate(path))
+}
 
-    let matrix: RunMatrix = match toml::from_str(&contents) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Error parsing '{}': {}", path, e);
-            process::exit(1);
-        }
-    };
-
-    println!("Loaded {} run(s) from '{}'", matrix.runs.len(), path);
-
-    if let Err(e) = matrix.validate() {
-        eprintln!("Validation failed: {}", e);
-        process::exit(1);
-    }
-
-    println!("Validation passed.");
-
-    // Summary
-    let enabled = matrix
-        .runs
-        .iter()
-        .filter(|r| r.skip_reason.is_none())
-        .count();
-    let skipped = matrix.runs.len() - enabled;
-    println!("  Enabled runs: {}", enabled);
-    println!("  Skipped runs: {}", skipped);
-
-    if skipped > 0 {
-        for run in &matrix.runs {
-            if let Some(reason) = &run.skip_reason {
-                println!("    - {}: {}", run.run_id, reason);
-            }
+fn validate(path: &str) -> Result<String, String> {
+    let matrix = matrix_cli::load_plan(path)?;
+    let mut summary = matrix_cli::summary(&matrix);
+    for run in matrix.runs {
+        if let Some(reason) = run.skip_reason {
+            summary.push_str(&format!("\n    - {}: {reason}", run.run_id));
         }
     }
+    Ok(summary)
 }
