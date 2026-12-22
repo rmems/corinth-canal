@@ -6,13 +6,14 @@ use super::json::parse_json_rejecting_duplicate_keys;
 use super::manifest::{MAX_HEADER_BYTES, find_index_file, list_safetensors_files, read_index};
 use super::model_load;
 use super::paths::index_shard_path;
-use super::validate::{dtype_size_bytes, expected_tensor_byte_size};
+use super::validate::expected_tensor_byte_size;
 use crate::error::{HybridError, Result};
 use engram_parser::f16_bits_to_f32 as f16_to_f32;
 use memmap2::Mmap;
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 // ── Tensor loading backend ──────────────────────────────────────────────
@@ -350,8 +351,7 @@ impl MappedSafetensorsCheckpoint {
         })
     }
 
-    /// Extract a full tensor as `Vec<f32>`, converting BF16/F16 as needed.
-    pub fn extract_tensor_f32(&self, name: &str, path: &str) -> Result<Vec<f32>> {
+    fn tensor_data(&self, name: &str, path: &str) -> Result<(&TensorLocation, &[u8])> {
         let loc = self
             .tensor_map
             .get(name)
@@ -360,153 +360,39 @@ impl MappedSafetensorsCheckpoint {
                 path: path.to_owned(),
             })?;
         let shard = &self.shards[loc.shard_idx];
-        let data_start = 8 + shard.header_len as usize + loc.data_offsets[0];
-        let data_end = 8 + shard.header_len as usize + loc.data_offsets[1];
-        let bytes = &shard.mmap[data_start..data_end];
-
-        match loc.dtype.as_str() {
-            "F32" => {
-                if !bytes.len().is_multiple_of(4) {
-                    return Err(HybridError::UnsupportedFormat(format!(
-                        "tensor '{name}' F32 data is not 4-byte aligned"
-                    )));
-                }
-                Ok(bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect())
-            }
-            "F16" => {
-                if !bytes.len().is_multiple_of(2) {
-                    return Err(HybridError::UnsupportedFormat(format!(
-                        "tensor '{name}' F16 data is not 2-byte aligned"
-                    )));
-                }
-                Ok(bytes
-                    .chunks_exact(2)
-                    .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                    .collect())
-            }
-            "BF16" => {
-                if !bytes.len().is_multiple_of(2) {
-                    return Err(HybridError::UnsupportedFormat(format!(
-                        "tensor '{name}' BF16 data is not 2-byte aligned"
-                    )));
-                }
-                Ok(bytes
-                    .chunks_exact(2)
-                    .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                    .collect())
-            }
-            "INT4" | "I4" | "U4" => {
-                // Int4: packed format, 2 elements per byte.
-                // Compute exact expected element count from shape.
-                let expected_elements = loc.shape.iter().product::<usize>();
-                let mut out = Vec::with_capacity(expected_elements);
-                let is_signed = loc.dtype == "I4";
-                for &byte in bytes {
-                    let low = byte & 0x0F;
-                    let high = byte >> 4;
-                    if is_signed {
-                        // Sign-extend 4-bit to 8-bit, then convert to f32
-                        out.push(((low as i8) << 4 >> 4) as f32);
-                        if out.len() < expected_elements {
-                            out.push(((high as i8) << 4 >> 4) as f32);
-                        }
-                    } else {
-                        out.push(low as f32);
-                        if out.len() < expected_elements {
-                            out.push(high as f32);
-                        }
-                    }
-                }
-                Ok(out)
-            }
-            other => Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' has unsupported Safetensors dtype '{other}'"
-            ))),
-        }
+        let base = 8 + shard.header_len as usize;
+        let [start, end] = loc.data_offsets;
+        Ok((loc, &shard.mmap[base + start..base + end]))
     }
 
-    /// Extract a single row (token embedding) as `Vec<f32>`.
+    /// Extract a full tensor as `Vec<f32>`, converting packed and half types.
+    pub fn extract_tensor_f32(&self, name: &str, path: &str) -> Result<Vec<f32>> {
+        let (loc, bytes) = self.tensor_data(name, path)?;
+        loc.decode(name, bytes, 0..loc.shape.iter().product())
+    }
+
+    /// Extract a single row without allocating the rest of the embedding table.
     pub fn extract_token_embedding(
         &self,
         name: &str,
         path: &str,
         token_id: usize,
     ) -> Result<Vec<f32>> {
-        let loc = self
-            .tensor_map
-            .get(name)
-            .ok_or_else(|| HybridError::MissingTensor {
-                name: name.to_owned(),
-                path: path.to_owned(),
-            })?;
-        if loc.shape.len() != 2 {
+        let (loc, bytes) = self.tensor_data(name, path)?;
+        let &[rows, width] = loc.shape.as_slice() else {
             return Err(HybridError::UnsupportedFormat(format!(
                 "token embedding tensor '{name}' must be rank-2, got {:?}",
                 loc.shape
             )));
-        }
-        let d0 = loc.shape[0];
-        let d1 = loc.shape[1];
-        if token_id >= d0 {
+        };
+        if token_id >= rows {
             return Err(HybridError::InputLengthMismatch {
-                expected: d0,
+                expected: rows,
                 got: token_id,
             });
         }
-        let row_elements = d1;
-        let row_bytes = if loc.dtype == "INT4" || loc.dtype == "I4" || loc.dtype == "U4" {
-            // Int4: packed format, 2 elements per byte
-            row_elements.div_ceil(2)
-        } else {
-            let element_size = dtype_size_bytes(&loc.dtype).unwrap_or(2);
-            row_elements * element_size
-        };
-        let shard = &self.shards[loc.shard_idx];
-        let data_start = 8 + shard.header_len as usize + loc.data_offsets[0];
-        let row_start = data_start + token_id * row_bytes;
-        let row_end = row_start + row_bytes;
-        let bytes = &shard.mmap[row_start..row_end];
-
-        match loc.dtype.as_str() {
-            "F32" => Ok(bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect()),
-            "F16" => Ok(bytes
-                .chunks_exact(2)
-                .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                .collect()),
-            "BF16" => Ok(bytes
-                .chunks_exact(2)
-                .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                .collect()),
-            "INT4" | "I4" | "U4" => {
-                let mut out = Vec::with_capacity(row_elements);
-                let is_signed = loc.dtype == "I4";
-                for &byte in bytes {
-                    let low = byte & 0x0F;
-                    let high = byte >> 4;
-                    if is_signed {
-                        out.push(((low as i8) << 4 >> 4) as f32);
-                        if out.len() < row_elements {
-                            out.push(((high as i8) << 4 >> 4) as f32);
-                        }
-                    } else {
-                        out.push(low as f32);
-                        if out.len() < row_elements {
-                            out.push(high as f32);
-                        }
-                    }
-                }
-                Ok(out)
-            }
-            other => Err(HybridError::UnsupportedFormat(format!(
-                "token embedding tensor '{name}' has unsupported dtype '{other}'"
-            ))),
-        }
+        let start = token_id * width;
+        loc.decode(name, bytes, start..start + width)
     }
 
     pub fn tensor_info(&self, name: &str) -> Option<(&str, &[usize])> {
@@ -520,6 +406,51 @@ impl MappedSafetensorsCheckpoint {
         let bytes = fs::read(&config_path).map_err(|e| model_load(&config_path, e.to_string()))?;
         serde_json::from_slice(&bytes)
             .map_err(|e| model_load(&config_path, format!("parse config.json: {e}")))
+    }
+}
+
+impl TensorLocation {
+    // from_directory validates the shape product and byte count. Index the
+    // tensor by element because adjacent 4-bit rows can share a byte.
+    fn decode(&self, name: &str, bytes: &[u8], elements: Range<usize>) -> Result<Vec<f32>> {
+        let values = match self.dtype.as_str() {
+            "F32" => bytes.as_chunks::<4>().0[elements]
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect(),
+            "F16" | "BF16" => {
+                let convert = if self.dtype == "F16" {
+                    f16_to_f32
+                } else {
+                    bf16_to_f32
+                };
+                bytes.as_chunks::<2>().0[elements]
+                    .iter()
+                    .map(|&word| convert(u16::from_le_bytes(word)))
+                    .collect()
+            }
+            "INT4" | "I4" | "U4" => {
+                let signed = self.dtype == "I4";
+                elements
+                    .map(|i| {
+                        let byte = bytes[i / 2];
+                        let nibble = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+                        if signed {
+                            ((nibble as i8) << 4 >> 4) as f32
+                        } else {
+                            nibble as f32
+                        }
+                    })
+                    .collect()
+            }
+            other => {
+                return Err(HybridError::UnsupportedFormat(format!(
+                    "tensor '{name}' has unsupported Safetensors dtype '{other}'"
+                )));
+            }
+        };
+        Ok(values)
     }
 }
 

@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+use super::config::HfConfig;
+use super::discovery::{classify_tensor, discover_candidates};
+use super::manifest::{
+    INDEX_UNREFERENCED_SHARDS_KEY, build_manifest, merge_shard_metadata,
+    shard_metadata_namespaced_key,
+};
+use super::paths::{canonical_existing_or_parent, parent_or_current};
+use super::validate::dtype_size_bytes;
 use super::*;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::Write;
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TestDir(PathBuf);
@@ -40,11 +51,15 @@ fn temp_dir(name: &str) -> TestDir {
 }
 
 fn write_safetensors(path: &Path, header: &str, data_len: usize) {
+    write_payload(path, header, &vec![0u8; data_len]);
+}
+
+fn write_payload(path: &Path, header: &str, data: &[u8]) {
     let mut file = File::create(path).unwrap();
     file.write_all(&(header.len() as u64).to_le_bytes())
         .unwrap();
     file.write_all(header.as_bytes()).unwrap();
-    file.write_all(&vec![0u8; data_len]).unwrap();
+    file.write_all(data).unwrap();
 }
 
 #[test]
@@ -1018,7 +1033,7 @@ fn windows_same_file_detects_hardlinks_via_file_id() {
     std::fs::hard_link(&original, &hardlink).unwrap();
 
     // Verify paths_refer_to_same_file returns true for hardlinks (uses Win32 FFI file-id comparison)
-    assert!(super::paths_refer_to_same_file(&original, &hardlink).unwrap());
+    assert!(super::paths::paths_refer_to_same_file(&original, &hardlink).unwrap());
 
     // Verify different files return false
     let different = dir.join("different.safetensors");
@@ -1027,5 +1042,132 @@ fn windows_same_file_detects_hardlinks_via_file_id() {
         r#"{"b.weight": {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]}}"#,
         2,
     );
-    assert!(!super::paths_refer_to_same_file(&original, &different).unwrap());
+    assert!(!super::paths::paths_refer_to_same_file(&original, &different).unwrap());
+}
+
+fn with_tensor(
+    dtype: &str,
+    shape: &[usize],
+    data: &[u8],
+    test: impl FnOnce(&MappedSafetensorsCheckpoint, &str),
+) {
+    let dir = temp_dir(dtype);
+    let path = dir.to_str().unwrap();
+    let header = serde_json::json!({
+        "token_embd.weight": {"dtype": dtype, "shape": shape, "data_offsets": [0, data.len()]}
+    });
+    write_payload(&dir.join("model.safetensors"), &header.to_string(), data);
+    fs::write(dir.join("config.json"), r#"{"architectures":["TestModel"],"hidden_size":128,"num_hidden_layers":2,"vocab_size":1000}"#).unwrap();
+    let checkpoint = MappedSafetensorsCheckpoint::from_directory(path).unwrap();
+    test(&checkpoint, path);
+}
+
+/// Both extraction APIs must agree on every row of the same mapped tensor.
+fn check_rows(dtype: &str, width: usize, data: &[u8], expected: &[f32]) {
+    let rows = expected.len() / width;
+    with_tensor(dtype, &[rows, width], data, |checkpoint, path| {
+        let name = "token_embd.weight";
+        assert_eq!(checkpoint.extract_tensor_f32(name, path).unwrap(), expected);
+        for (token, row) in expected.chunks_exact(width).enumerate() {
+            assert_eq!(
+                checkpoint
+                    .extract_token_embedding(name, path, token)
+                    .unwrap(),
+                row,
+                "{dtype} row {token}"
+            );
+        }
+    });
+}
+
+#[test]
+fn odd_width_rows_share_the_boundary_byte() {
+    // Contiguous nibbles: [1, 2, 3] [4, 5, 6]. The second row starts at 0x43.
+    for dtype in ["INT4", "U4", "I4"] {
+        check_rows(dtype, 3, &[0x21, 0x43, 0x65], &[1., 2., 3., 4., 5., 6.]);
+    }
+}
+
+#[test]
+fn packed_dtypes_use_nibbles_instead_of_byte_strides() {
+    for dtype in ["INT4", "I4", "U4"] {
+        assert_eq!(dtype_size_bytes(dtype), None);
+    }
+}
+
+#[test]
+fn int4_unpacks_low_nibble_first() {
+    check_rows(
+        "INT4",
+        4,
+        &[0x12, 0x34, 0x56, 0x78],
+        &[2., 1., 4., 3., 6., 5., 8., 7.],
+    );
+}
+
+#[test]
+fn i4_sign_extends_both_nibbles() {
+    check_rows("I4", 2, &[0x8f], &[-1., -8.]);
+}
+
+#[test]
+fn u4_preserves_unsigned_nibbles() {
+    check_rows("U4", 2, &[0x8f], &[15., 8.]);
+}
+
+#[test]
+fn int4_ignores_unused_high_nibble() {
+    check_rows("INT4", 1, &[0x12], &[2.]);
+    check_rows(
+        "I4",
+        3,
+        &[0x21, 0xf3, 0x85, 0x76, 0xfa],
+        &[1., 2., 3., -1., 5., -8., 6., 7., -6.],
+    );
+}
+
+#[test]
+fn int4_embeddings_read_each_token() {
+    check_rows(
+        "INT4",
+        4,
+        &[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc],
+        &[2., 1., 4., 3., 6., 5., 8., 7., 10., 9., 12., 11.],
+    );
+}
+
+#[test]
+fn floating_embeddings_match_full_tensor_extraction() {
+    let expected = [1.0_f32, -2., 0., 0.5];
+    check_rows(
+        "F32",
+        2,
+        &expected.map(f32::to_le_bytes).concat(),
+        &expected,
+    );
+    check_rows("F16", 2, &[0, 0x3c, 0, 0xc0, 0, 0, 0, 0x38], &expected);
+    check_rows("BF16", 2, &[0x80, 0x3f, 0, 0xc0, 0, 0, 0, 0x3f], &expected);
+}
+
+#[test]
+fn mapped_extraction_reports_missing_names_and_bad_rows() {
+    with_tensor("F32", &[2, 4], &[0; 32], |cp, path| {
+        assert!(matches!(
+            cp.extract_tensor_f32("missing", path),
+            Err(HybridError::MissingTensor { .. })
+        ));
+        assert!(matches!(
+            cp.extract_token_embedding("token_embd.weight", path, 2),
+            Err(HybridError::InputLengthMismatch {
+                expected: 2,
+                got: 2
+            })
+        ));
+    });
+    with_tensor("F16", &[2], &[0; 4], |cp, path| {
+        assert!(matches!(
+            cp.extract_token_embedding("token_embd.weight", path, 0),
+            Err(HybridError::UnsupportedFormat(_))
+        ));
+    });
 }
