@@ -1587,6 +1587,8 @@ fn router_uploads_the_selected_iq3_m_tensor() {
     assert_eq!(model.synapse_source(), "dequantized-iq3_m");
     assert!(model.dequantized_q8_0_synapse_tensor_name().is_none());
     assert!(model.dequantized_q5_k_synapse_tensor_name().is_none());
+    drop(model);
+    std::fs::remove_file(path).expect("remove IQ3_M router fixture");
 }
 
 #[test]
