@@ -18,7 +18,31 @@ fn cargo_features_match_the_documented_build_contract() {
     );
     assert_eq!(features["default"][0].as_str(), Some("cuda"));
     assert_eq!(features["cuda"][0].as_str(), Some("dep:cust"));
+    let myelin = &manifest["dependencies"]["myelin-accelerator"];
+    assert_eq!(myelin["version"].as_str(), Some("=0.2.0"));
+    assert_eq!(myelin["optional"].as_bool(), Some(true));
+    assert_eq!(myelin["default-features"].as_bool(), Some(false));
+    assert!(
+        myelin.get("features").is_none(),
+        "Myelin CUDA would force nvcc in gpu-stub builds"
+    );
     assert_eq!(features["gpu-stub"][0].as_str(), Some("cuda"));
+
+    // The offline source lookup must track the same pin without bringing in
+    // Corinth's dev-dependencies on a fresh library build.
+    #[cfg(all(feature = "cuda", not(feature = "gpu-stub")))]
+    {
+        if let Some(dir) = option_env!("CORINTH_MYELIN_CU_DIR") {
+            assert!(Path::new(dir).join("spiking_network.cu").is_file());
+            return;
+        }
+        let path = Path::new(env!("OUT_DIR")).join("myelin-sources/Cargo.toml");
+        let probe: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap())
+            .expect("parse Myelin source lookup manifest");
+        let deps = probe["dependencies"].as_table().unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps["myelin-accelerator"]["version"], myelin["version"]);
+    }
 }
 
 #[test]
@@ -47,7 +71,7 @@ fn gpu_stub_build_script_forces_stub_before_nvcc_compilation() {
     );
     assert!(
         build_rs.contains("fn build_cuda_stub"),
-        "stub fatbin/shim wiring should live in build_cuda_stub"
+        "stub fatbin wiring should live in build_cuda_stub"
     );
     let build_contract = compact_ws(&build_rs);
     assert!(

@@ -92,6 +92,6 @@ last_proven_run = ""
 [[component]]
 path            = "src/gpu"
 status          = "reference"
-target_repo     = "rmems-gpu"
-owner_notes     = "Blocked on build.rs portability."
+target_repo     = "Limen-Neural/myelin-accelerator"
+owner_notes     = "Compile the generic CUDA sources from Myelin 0.2.0. Retain GIF, SAAQ, projection, legacy STDP and the driver bridge pending parity."
 last_proven_run = ""

@@ -39,7 +39,7 @@ fn runtime_gpu_arch_tag() -> String {
 pub enum LaunchType {
     /// PTX/fatbin kernel launched via cust::launch! macro
     PtxFatbin,
-    /// Blackwell-critical F16 kernel launched via C ABI shim
+    /// Retained for historical events and callers using a C ABI shim.
     CAbiShim,
 }
 

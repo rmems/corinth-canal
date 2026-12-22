@@ -45,8 +45,8 @@ reviews:
     - path: src/gpu/kernels/**
       instructions: >-
         CUDA kernels built by build.rs (CUDA 13.3, sm_120). Check bounds,
-        grid/block math, shared-memory races and that the C ABI in
-        myelin_shim.h matches the Rust extern declarations. They only run on
+        grid/block math, shared-memory races and that kernel signatures
+        match the Rust cust launch arguments. They only run on
         the self-hosted GPU runner.
     - path: build.rs
       instructions: >-

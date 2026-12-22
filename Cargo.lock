@@ -190,7 +190,6 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 name = "corinth-canal"
 version = "0.2.0"
 dependencies = [
- "cc",
  "cortex-hybrid",
  "cust",
  "dotenvy",
@@ -198,6 +197,7 @@ dependencies = [
  "hybrid-fusion",
  "libc",
  "memmap2",
+ "myelin-accelerator",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -969,6 +969,18 @@ checksum = "50b7e5b27aa02a74bac8c3f23f448f8d87ff11f92d3aac1a6ed369ee08cc56c1"
 dependencies = [
  "libc",
  "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "myelin-accelerator"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afa83f62e0f7682560d3bc780f9b7382e8002bd945bf4b53324f2c648661c0ee"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 

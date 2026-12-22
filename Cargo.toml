@@ -18,6 +18,8 @@ hybrid-fusion = { version = "0.4", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 cust = { version = "0.3.2", optional = true }
+# build.rs compiles the packaged cu/ files. Pin the layout and kernel ABI.
+myelin-accelerator = { version = "=0.2.0", default-features = false, optional = true }
 tracing = "0.1"
 memmap2 = "0.9"
 libc = "0.2"
@@ -48,19 +50,19 @@ toml    = "1.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 [build-dependencies]
-cc = "1.0"
+serde_json = "1"
 
 [features]
 # `--no-default-features` is the CPU-only build and does not compile the CUDA
 # backend. `cuda` builds the real backend and requires nvcc. `gpu-stub` implies
-# `cuda` and always embeds empty fatbins plus the failing shim (even when nvcc
-# is installed), so the CUDA/cust API is present but GPU execution is never
+# `cuda` and always embeds empty fatbins even when nvcc is installed.
+# The CUDA/cust API is present but GPU execution is never
 # available at runtime. It is not a no-CUDA build: enabling `cust` builds
 # `cust_raw`, whose build script calls `find_cuda_helper::include_cuda()` and
 # panics with "Could not find a cuda installation" when the host has no CUDA
 # library layout. CPU-only hosts must omit `gpu-stub`.
 default = ["cuda"]
-cuda = ["dep:cust"]
+cuda = ["dep:cust", "dep:myelin-accelerator"]
 gpu-stub = ["cuda"]
 [[example]]
 name = "gpu_smoke_test"

@@ -12,7 +12,6 @@
 
 use super::context::GpuContext;
 use super::error::{GpuError, GpuResult};
-use super::ffi;
 use super::kernel::KernelModule;
 use super::memory::GpuBuffer;
 use super::sentry_capture::{LaunchContext, LaunchType, capture_launch_failure};
@@ -23,19 +22,22 @@ use cust::stream::{Stream, StreamFlags};
 const SATSOLVER_BLOCK_SIZE: u32 = 256;
 const SATSOLVER_SHARED_MEM_BYTES: u32 = 0;
 const TEMPORAL_BLOCK_SIZE: u32 = 256;
-const TEMPORAL_GRID_SIZE: u32 = 8; // 8 * 256 = 2048 exact for Blackwell alignment (N_NEURONS)
 const TEMPORAL_SHARED_MEM_BYTES: u32 = 0;
 const SNAPSHOT_CHANNELS: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SynapsePrecision {
-    None,
-    F32,
-    F16,
+enum SynapseWeights {
+    F32(GpuBuffer<f32>),
+    F16(GpuBuffer<u16>),
+}
+
+struct ResidentSynapse {
+    signature: String,
+    weights: SynapseWeights,
 }
 
 struct TemporalState {
     neuron_count: usize,
+    grid: u32,
     n_inputs: usize,
     membrane: GpuBuffer<f32>,
     refractory: GpuBuffer<u32>,
@@ -43,10 +45,7 @@ struct TemporalState {
     input_current: GpuBuffer<f32>,
     input_spikes: GpuBuffer<f32>,
     adaptation: GpuBuffer<f32>,
-    weights_f32: GpuBuffer<f32>,
-    weights_f16: Option<GpuBuffer<u16>>,
-    synapse_precision: SynapsePrecision,
-    synapse_signature: Option<String>,
+    synapse: Option<ResidentSynapse>,
     snapshot: GpuBuffer<f32>,
     best_walker: GpuBuffer<u32>, // persistent 1-element for SAAQ on-device reduction
     saaq_partial_scores: GpuBuffer<f32>,
@@ -129,17 +128,12 @@ impl GpuAccelerator {
         !cfg!(gpu_stub) && self._ctx.is_some()
     }
 
-    /// `true` if a CUDA context is available. PTX-backed helpers may still be
-    /// unavailable if module loading failed, but the shim-backed temporal F16
-    /// path can still run.
-    ///
-    /// Always `false` under `cfg(gpu_stub)`, including when a driver context
-    /// would otherwise be usable. Stub builds must not select GPU execution.
+    /// Every launch needs both the context and the loaded fatbins.
     pub fn is_ready(&self) -> bool {
         if cfg!(gpu_stub) {
             return false;
         }
-        self.has_context()
+        self._ctx.is_some() && self.modules.is_some()
     }
 
     /// Borrow the loaded kernel module, or return an error.
@@ -192,7 +186,7 @@ impl GpuAccelerator {
         ])?;
 
         let stream = Self::new_stream()?;
-        let grid = Self::ceil_div_u32(neuron_count as u32, TEMPORAL_BLOCK_SIZE);
+        let grid = state.grid;
         unsafe {
             launch!(project_snapshot_current<<<grid, TEMPORAL_BLOCK_SIZE, TEMPORAL_SHARED_MEM_BYTES, stream>>>(
                 state.snapshot.as_device_ptr(),
@@ -226,7 +220,7 @@ impl GpuAccelerator {
             .as_mut()
             .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
         let stream = Self::new_stream()?;
-        let grid = Self::ceil_div_u32(neuron_count as u32, TEMPORAL_BLOCK_SIZE);
+        let grid = state.grid;
 
         unsafe {
             launch!(lif_step<<<grid, TEMPORAL_BLOCK_SIZE, TEMPORAL_SHARED_MEM_BYTES, stream>>>(
@@ -253,26 +247,23 @@ impl GpuAccelerator {
             .map_err(|e| GpuError::LaunchFailed(format!("lif_step sync: {e:?}")))
     }
 
-    pub fn temporal_spikes_to_vec(&self, neuron_count: usize) -> GpuResult<Vec<u32>> {
+    fn resident_state(&self) -> GpuResult<&TemporalState> {
         if !self.has_context() {
             return Err(GpuError::NoGpu);
         }
-        let state = self
-            .temporal_state
+        self.temporal_state
             .as_ref()
-            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
+            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))
+    }
+
+    pub fn temporal_spikes_to_vec(&self, neuron_count: usize) -> GpuResult<Vec<u32>> {
+        let state = self.resident_state()?;
         Self::expect_len("temporal spikes", state.spikes_out.len(), neuron_count)?;
         state.spikes_out.to_vec()
     }
 
     pub fn temporal_membrane_to_vec(&self, neuron_count: usize) -> GpuResult<Vec<f32>> {
-        if !self.has_context() {
-            return Err(GpuError::NoGpu);
-        }
-        let state = self
-            .temporal_state
-            .as_ref()
-            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
+        let state = self.resident_state()?;
         Self::expect_len("temporal membrane", state.membrane.len(), neuron_count)?;
         state.membrane.to_vec()
     }
@@ -299,90 +290,71 @@ impl GpuAccelerator {
             .map_err(|e| GpuError::MemoryError(format!("input_spikes upload failed: {e}")))
     }
 
-    /// Load synapse weight matrix for GIF weighted kernel. Must match neuron_count * n_inputs.
-    /// Call after ensure_temporal_state or it will be overwritten on realloc.
+    fn synapse_target(&mut self, len: usize) -> GpuResult<&mut Option<ResidentSynapse>> {
+        if !self.has_context() {
+            return Err(GpuError::NoGpu);
+        }
+        let state = self
+            .temporal_state
+            .as_mut()
+            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
+        let expected = state.neuron_count * state.n_inputs;
+        if len != expected {
+            return Err(GpuError::MemoryError(format!(
+                "weights length mismatch: expected {expected} ({}x{}), got {len}",
+                state.neuron_count, state.n_inputs
+            )));
+        }
+        Ok(&mut state.synapse)
+    }
+
+    /// Upload a square f32 matrix once per source signature.
     pub fn load_synapse_weights_named(
         &mut self,
         signature: &str,
         weights: &[f32],
     ) -> GpuResult<()> {
-        if !self.has_context() {
-            return Err(GpuError::NoGpu);
-        }
-        let state = self
-            .temporal_state
-            .as_mut()
-            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
-        let expected = state.neuron_count * state.n_inputs;
-        if weights.len() != expected {
-            return Err(GpuError::MemoryError(format!(
-                "weights length mismatch: expected {} ({}x{}), got {}",
-                expected,
-                state.neuron_count,
-                state.n_inputs,
-                weights.len()
-            )));
-        }
-        if state.synapse_precision == SynapsePrecision::F32
-            && state.synapse_signature.as_deref() == Some(signature)
+        let slot = self.synapse_target(weights.len())?;
+        if let Some(ResidentSynapse {
+            signature: key,
+            weights: SynapseWeights::F32(buffer),
+        }) = slot
         {
-            return Ok(());
+            if key != signature {
+                buffer.upload(weights)?;
+                *key = signature.to_owned();
+            }
+        } else {
+            *slot = Some(ResidentSynapse {
+                signature: signature.to_owned(),
+                weights: SynapseWeights::F32(GpuBuffer::from_slice(weights)?),
+            });
         }
-        state
-            .weights_f32
-            .upload(weights)
-            .map_err(|e| GpuError::MemoryError(format!("synapse weights upload failed: {e}")))?;
-        state.synapse_precision = SynapsePrecision::F32;
-        state.synapse_signature = Some(signature.to_owned());
         Ok(())
     }
 
-    /// Load an FP16 synapse matrix directly from a CUDA-registered host slice.
-    /// Reuses the resident device weights if the same source signature is already loaded.
+    /// Load an FP16 matrix directly from a CUDA-registered host slice.
     pub fn load_synapse_weights_f16_registered(
         &mut self,
         signature: &str,
         weights: &[u16],
     ) -> GpuResult<()> {
-        if !self.has_context() {
-            return Err(GpuError::NoGpu);
-        }
-        let state = self
-            .temporal_state
-            .as_mut()
-            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
-        let expected = state.neuron_count * state.n_inputs;
-        if weights.len() != expected {
-            return Err(GpuError::MemoryError(format!(
-                "f16 weights length mismatch: expected {} ({}x{}), got {}",
-                expected,
-                state.neuron_count,
-                state.n_inputs,
-                weights.len()
-            )));
-        }
-
-        if state.synapse_precision == SynapsePrecision::F16
-            && state.synapse_signature.as_deref() == Some(signature)
+        let slot = self.synapse_target(weights.len())?;
+        if let Some(ResidentSynapse {
+            signature: key,
+            weights: SynapseWeights::F16(buffer),
+        }) = slot
         {
-            return Ok(());
-        }
-
-        let f16_weights = match state.weights_f16.as_mut() {
-            Some(weights_f16) => weights_f16,
-            _ => {
-                state.weights_f16 = Some(GpuBuffer::<u16>::alloc(expected)?);
-                state
-                    .weights_f16
-                    .as_mut()
-                    .expect("weights_f16 was just inserted")
+            if key != signature {
+                buffer.upload(weights)?;
+                *key = signature.to_owned();
             }
-        };
-        f16_weights.upload(weights).map_err(|e| {
-            GpuError::MemoryError(format!("registered f16 synapse upload failed: {e}"))
-        })?;
-        state.synapse_precision = SynapsePrecision::F16;
-        state.synapse_signature = Some(signature.to_owned());
+        } else {
+            *slot = Some(ResidentSynapse {
+                signature: signature.to_owned(),
+                weights: SynapseWeights::F16(GpuBuffer::from_slice(weights)?),
+            });
+        }
         Ok(())
     }
 
@@ -392,76 +364,56 @@ impl GpuAccelerator {
     /// Fills spikes_out and updates membrane/adaptation/refractory.
     /// Returns the SAAQ best-walker index from on-device reduction (single u32 download).
     pub fn gif_step_weighted_tick(&mut self, neuron_count: usize) -> GpuResult<u32> {
-        self.ensure_temporal_state(neuron_count)?;
-
-        let state = self
-            .temporal_state
-            .as_mut()
-            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
-        if state.synapse_precision == SynapsePrecision::None {
-            return Err(GpuError::MemoryError(
+        // Only explicit preparation may resize state and discard the loaded matrix.
+        let state = self.resident_state()?;
+        if state.neuron_count != neuron_count {
+            return Err(GpuError::MemoryError(format!(
+                "weighted tick requested {neuron_count} neurons, resident state has {}. Prepare the new size and reload weights first",
+                state.neuron_count
+            )));
+        }
+        let synapse = state.synapse.as_ref().ok_or_else(|| {
+            GpuError::MemoryError(
                 "synapse weights must be loaded before gif_step_weighted_tick".into(),
-            ));
-        }
-        let stream = Self::new_stream()?;
-        // Hardcoded Blackwell alignment: 8 blocks * 256 threads = 2048 neurons exact.
-        // This maxes L1/shared memory bandwidth without warp divergence on sm_120.
-        let grid = TEMPORAL_GRID_SIZE;
-        let shared_bytes = (state.n_inputs * 4) as u32; // f32 * n_inputs
-
-        unsafe {
-            match state.synapse_precision {
-                SynapsePrecision::F32 => {
-                    let modules = self.modules.as_ref().ok_or(GpuError::NoGpu)?;
-                    let gif_step = modules.get_function("gif_step_weighted")?;
-                    launch!(gif_step<<<grid, TEMPORAL_BLOCK_SIZE, shared_bytes, stream>>>(
-                        state.membrane.as_device_ptr(),
-                        state.adaptation.as_device_ptr(),
-                        state.weights_f32.as_device_ptr(),
-                        state.input_spikes.as_device_ptr(),
-                        state.refractory.as_device_ptr(),
-                        state.spikes_out.as_device_ptr(),
-                        neuron_count as i32,
-                        state.n_inputs as i32
-                    ))
-                    .map_err(|e| {
-                        Self::ptx_launch_error(
-                            "gif_step_weighted",
-                            grid,
-                            TEMPORAL_BLOCK_SIZE,
-                            shared_bytes,
-                            Some(neuron_count),
-                            e,
-                        )
-                    })?;
-                }
-                SynapsePrecision::F16 => {
-                    let weights_f16 = state.weights_f16.as_ref().ok_or_else(|| {
-                        GpuError::MemoryError("f16 synapse buffer not initialised".into())
-                    })?;
-                    ffi::launch_gif_step_weighted_f16(
-                        &stream,
-                        grid,
-                        TEMPORAL_BLOCK_SIZE,
-                        shared_bytes,
-                        state.membrane.as_device_ptr(),
-                        state.adaptation.as_device_ptr(),
-                        weights_f16.as_device_ptr(),
-                        state.input_spikes.as_device_ptr(),
-                        state.refractory.as_device_ptr(),
-                        state.spikes_out.as_device_ptr(),
-                        neuron_count as i32,
-                        state.n_inputs as i32,
-                    )?;
-                }
-                SynapsePrecision::None => unreachable!("validated above"),
+            )
+        })?;
+        let (name, weights) = match &synapse.weights {
+            SynapseWeights::F32(buffer) => ("gif_step_weighted", buffer.as_device_ptr().as_raw()),
+            SynapseWeights::F16(buffer) => {
+                ("gif_step_weighted_f16", buffer.as_device_ptr().as_raw())
             }
+        };
+        let gif_step = self.kernels()?.get_function(name)?;
+        let stream = Self::new_stream()?;
+        let grid = state.grid;
+        let shared_bytes = u32::try_from(state.n_inputs * size_of::<f32>())
+            .map_err(|_| GpuError::LaunchFailed("GIF shared memory size exceeds u32".into()))?;
+        // SAFETY: both kernels take the same argument layout. The enum pairs
+        // each device address with a kernel of the matching weight precision.
+        unsafe {
+            launch!(gif_step<<<grid, TEMPORAL_BLOCK_SIZE, shared_bytes, stream>>>(
+                state.membrane.as_device_ptr(),
+                state.adaptation.as_device_ptr(),
+                weights,
+                state.input_spikes.as_device_ptr(),
+                state.refractory.as_device_ptr(),
+                state.spikes_out.as_device_ptr(),
+                neuron_count as i32,
+                state.n_inputs as i32
+            ))
+            .map_err(|e| {
+                Self::ptx_launch_error(
+                    name,
+                    grid,
+                    TEMPORAL_BLOCK_SIZE,
+                    shared_bytes,
+                    Some(neuron_count),
+                    e,
+                )
+            })?;
         }
 
-        // Immediately launch SAAQ reduction on same stream (no intermediate sync).
-        // This kills the Rust for-loop over 2048 values. Only 4-byte result downloaded.
-        let walker = self.saaq_find_best_walker(&stream, neuron_count)?;
-        Ok(walker)
+        self.saaq_find_best_walker(&stream, state)
     }
 
     pub fn reset_temporal_state(&mut self) -> GpuResult<()> {
@@ -475,8 +427,7 @@ impl GpuAccelerator {
         if let Some(modules) = self.modules.as_ref() {
             let reset_membrane = modules.get_function("reset_membrane")?;
             let stream = Self::new_stream()?;
-            // Hardcoded Blackwell alignment for 2048 neurons
-            let grid = TEMPORAL_GRID_SIZE;
+            let grid = state.grid;
 
             unsafe {
                 launch!(reset_membrane<<<grid, TEMPORAL_BLOCK_SIZE, TEMPORAL_SHARED_MEM_BYTES, stream>>>(
@@ -539,22 +490,13 @@ impl GpuAccelerator {
     pub fn synapse_signature(&self) -> Option<&str> {
         self.temporal_state
             .as_ref()
-            .and_then(|state| state.synapse_signature.as_deref())
+            .and_then(|state| state.synapse.as_ref())
+            .map(|s| s.signature.as_str())
     }
 
     /// Copy the best SAT walker assignment into `output`.
     ///
-    /// Completes the SAT pipeline whose reducer [`Self::satsolver_aux_reduce_best`]
-    /// is already live: this wrapper launches the `satsolver_extract` kernel and
-    /// blocks until the best solved assignment has been written to `output`.
-    ///
-    /// There is currently no Rust caller. The kernel remains a load-time
-    /// requirement, and this method is the only host-side way to read a
-    /// solution back out, so the wrapper stays public until a caller lands.
-    ///
-    /// This wrapper matches the updated CUDA signature and blocks until the
-    /// extract kernel has completed.
-    #[allow(clippy::too_many_arguments)]
+    /// Blocks until the assignment has been written to `output`.
     pub fn satsolver_extract(
         &self,
         assignment: &GpuBuffer<u8>,
@@ -622,29 +564,42 @@ impl GpuAccelerator {
     /// On-device SAAQ reduction: pass 1 emits one partial winner per block, then a single
     /// warp-sized pass 2 reduces those partials to one final best walker.
     /// Launches on `stream` after `gif_step_weighted`; synchronizes before the minimal device read.
-    fn saaq_find_best_walker(&mut self, stream: &Stream, neuron_count: usize) -> GpuResult<u32> {
-        self.ensure_temporal_state(neuron_count)?;
-
-        let state = self
-            .temporal_state
-            .as_mut()
-            .ok_or_else(|| GpuError::MemoryError("temporal state not initialised".into()))?;
-
-        let adaptation_scale = 0.22f32; // matches GIF_ADAPTATION_SCALE from spiking_network.cu
-
-        ffi::launch_saaq_find_best_walker(
-            stream,
-            TEMPORAL_GRID_SIZE,
-            TEMPORAL_BLOCK_SIZE,
-            0,
-            state.membrane.as_device_ptr(),
-            state.adaptation.as_device_ptr(),
-            state.saaq_partial_scores.as_device_ptr(),
-            state.saaq_partial_walkers.as_device_ptr(),
-            state.best_walker.as_device_ptr(),
-            neuron_count as i32,
-            adaptation_scale,
-        )?;
+    fn saaq_find_best_walker(&self, stream: &Stream, state: &TemporalState) -> GpuResult<u32> {
+        let neuron_count = state.neuron_count;
+        let kernels = self.kernels()?;
+        let first = kernels.get_function("saaq_find_best_walker")?;
+        let second = kernels.get_function("saaq_reduce_partials_f16")?;
+        let grid = state.grid;
+        // SAFETY: pass one writes one score and index per block. Pass two
+        // consumes those buffers on the same stream before the host read.
+        unsafe {
+            launch!(first<<<grid, TEMPORAL_BLOCK_SIZE, 0, stream>>>(
+                state.membrane.as_device_ptr(),
+                state.adaptation.as_device_ptr(),
+                state.saaq_partial_scores.as_device_ptr(),
+                state.saaq_partial_walkers.as_device_ptr(),
+                neuron_count as i32
+            ))
+            .map_err(|e| {
+                Self::ptx_launch_error(
+                    "saaq_find_best_walker",
+                    grid,
+                    TEMPORAL_BLOCK_SIZE,
+                    0,
+                    Some(neuron_count),
+                    e,
+                )
+            })?;
+            launch!(second<<<1u32, 32u32, 0, stream>>>(
+                state.saaq_partial_scores.as_device_ptr(),
+                state.saaq_partial_walkers.as_device_ptr(),
+                state.best_walker.as_device_ptr(),
+                grid as i32
+            ))
+            .map_err(|e| {
+                Self::ptx_launch_error("saaq_reduce_partials_f16", 1, 32, 0, Some(neuron_count), e)
+            })?;
+        }
 
         stream
             .synchronize()
@@ -795,10 +750,14 @@ impl GpuAccelerator {
 
     fn build_temporal_state(neuron_count: usize) -> GpuResult<TemporalState> {
         let n_inputs = neuron_count; // full connectivity for weighted GIF SNN (sparse can be added later)
-        let weight_size = neuron_count * n_inputs;
-        let saaq_partials_len = TEMPORAL_GRID_SIZE as usize;
+        // All temporal kernels take a signed count. SAAQ writes one partial per block.
+        let count = i32::try_from(neuron_count)
+            .map_err(|_| GpuError::LaunchFailed("temporal neuron count exceeds i32".into()))?;
+        let grid = (count as u32).div_ceil(TEMPORAL_BLOCK_SIZE);
+        let saaq_partials_len = grid as usize;
         Ok(TemporalState {
             neuron_count,
+            grid,
             n_inputs,
             membrane: GpuBuffer::<f32>::from_slice(&vec![0.0f32; neuron_count])?,
             refractory: GpuBuffer::<u32>::from_slice(&vec![0u32; neuron_count])?,
@@ -806,10 +765,7 @@ impl GpuAccelerator {
             input_current: GpuBuffer::<f32>::from_slice(&vec![0.0f32; neuron_count])?,
             input_spikes: GpuBuffer::<f32>::from_slice(&vec![0.0f32; n_inputs])?,
             adaptation: GpuBuffer::<f32>::from_slice(&vec![0.0f32; neuron_count])?,
-            weights_f32: GpuBuffer::<f32>::from_slice(&vec![0.0f32; weight_size])?,
-            weights_f16: None,
-            synapse_precision: SynapsePrecision::None,
-            synapse_signature: None,
+            synapse: None,
             snapshot: GpuBuffer::<f32>::from_slice(&[0.0f32; SNAPSHOT_CHANNELS])?,
             best_walker: GpuBuffer::<u32>::from_slice(&[0u32; 1])?,
             saaq_partial_scores: GpuBuffer::<f32>::from_slice(&vec![0.0f32; saaq_partials_len])?,
@@ -850,6 +806,185 @@ mod tests {
     }
 
     #[test]
+    fn weighted_ticks_preserve_spikes_and_saaq_winners_for_both_precisions() -> GpuResult<()> {
+        if !GpuContext::is_available() {
+            return Ok(());
+        }
+        let mut gpu = GpuAccelerator::new();
+        assert!(gpu.is_ready(), "driver present but kernels unavailable");
+        const N: usize = 512;
+        gpu.ensure_temporal_state(N)?;
+        let mut weights = vec![0u16; N * N];
+        weights[3 * N] = 0x3c00; // 1.0
+        weights[401 * N] = 0x3800; // 0.5
+        let mut input = vec![0.; N];
+        input[0] = 1.;
+        for half in [false, true] {
+            gpu.reset_temporal_state()?;
+            if half {
+                gpu.load_synapse_weights_f16_registered("half", &weights)?;
+            } else {
+                let floats: Vec<_> = weights
+                    .iter()
+                    .copied()
+                    .map(engram_parser::f16_bits_to_f32)
+                    .collect();
+                gpu.load_synapse_weights_named("float", &floats)?;
+            }
+            let wrong_size = gpu.gif_step_weighted_tick(N + 1).unwrap_err();
+            assert!(wrong_size.to_string().contains("resident state has 512"));
+            assert_eq!(
+                gpu.synapse_signature(),
+                Some(if half { "half" } else { "float" })
+            );
+            gpu.upload_temporal_input_spikes(&input)?;
+            // Recorded on the previous C ABI launch path at 60a671e.
+            // Two live rows, in different blocks, plus a zero-drive tie.
+            for (winner, spike3, spike401, v3, v401) in [
+                (401, 1, 0, 0x3f05c290, 0x3ec00000),
+                (401, 0, 1, 0, 0x3efc28f7),
+                (0, 0, 0, 0, 0),
+                (3, 0, 0, 0x3f355e58, 0),
+                (3, 1, 0, 0x3f899e1f, 0x3eaabcaf),
+                (401, 0, 0, 0, 0x3f248ba3),
+            ] {
+                assert_eq!(gpu.gif_step_weighted_tick(N)?, winner);
+                let spikes = gpu.temporal_spikes_to_vec(N)?;
+                assert_eq!((spikes[3], spikes[401]), (spike3, spike401));
+                let v = gpu.temporal_membrane_to_vec(N)?;
+                assert!((v[3] - f32::from_bits(v3)).abs() < 1e-6);
+                assert!((v[401] - f32::from_bits(v401)).abs() < 1e-6);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn weighted_tick_and_reset_cover_the_partial_ninth_block() -> GpuResult<()> {
+        if !GpuContext::is_available() {
+            return Ok(());
+        }
+        const N: usize = 2049;
+        let mut gpu = GpuAccelerator::new();
+        gpu.ensure_temporal_state(N)?;
+        let mut weights = vec![0.; N * N];
+        weights[N * N - 1] = 1.;
+        gpu.load_synapse_weights_named("tail", &weights)?;
+        let mut input = vec![0.; N];
+        input[N - 1] = 1.;
+        gpu.upload_temporal_input_spikes(&input)?;
+
+        let winner = gpu.gif_step_weighted_tick(N)?;
+        assert_eq!(gpu.temporal_spikes_to_vec(N)?[N - 1], 1);
+        assert_eq!(winner as usize, N - 1);
+        assert!(gpu.temporal_membrane_to_vec(N)?[N - 1] > 0.);
+        gpu.reset_temporal_state()?;
+        assert_eq!(gpu.temporal_membrane_to_vec(N)?[N - 1], 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn myelin_lif_matches_host_across_refractory_ticks() -> GpuResult<()> {
+        if !GpuContext::is_available() {
+            return Ok(());
+        }
+        let mut gpu = GpuAccelerator::new();
+        let current = [0.25, -0.5, 1.25, 0.75];
+        let mut membrane = [0.; 4];
+        let mut refractory = [0; 4];
+        gpu.ensure_temporal_state(4)?;
+        gpu.temporal_state
+            .as_mut()
+            .unwrap()
+            .input_current
+            .upload(&current)?;
+        for _ in 0..6 {
+            let spikes = myelin_accelerator::oracle::lif_step_oracle(
+                &mut membrane,
+                &current,
+                &mut refractory,
+            );
+            gpu.lif_step_tick(4)?;
+            assert_eq!(gpu.temporal_spikes_to_vec(4)?, spikes);
+            for (got, expected) in gpu.temporal_membrane_to_vec(4)?.iter().zip(membrane) {
+                assert!((got - expected).abs() < 1e-6);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn myelin_sat_reduction_and_extraction_match_host() -> GpuResult<()> {
+        if !GpuContext::is_available() {
+            return Ok(());
+        }
+        use myelin_accelerator::oracle::{
+            satsolver_aux_reduce_best_oracle, satsolver_extract_oracle,
+        };
+        let gpu = GpuAccelerator::new();
+        let mut scores = [10; 257];
+        scores[256] = 1;
+        let bits = (0..514).map(|i| (i % 3 == 0) as u8).collect::<Vec<_>>();
+        let clauses = [0, 2, 1, 3];
+        let expected = satsolver_aux_reduce_best_oracle(&bits, &scores, &clauses, 257, 2, 2, 2);
+        let assignment = GpuBuffer::from_slice(&bits)?;
+        let mut flags = GpuBuffer::<u8>::alloc(514)?;
+        let mut best = GpuBuffer::<i32>::alloc(1)?;
+        let mut walker = GpuBuffer::<i32>::alloc(1)?;
+        gpu.satsolver_aux_reduce_best(
+            &assignment,
+            &mut flags,
+            &GpuBuffer::from_slice(&scores)?,
+            &mut best,
+            &mut walker,
+            &GpuBuffer::from_slice(&clauses)?,
+            257,
+            2,
+            2,
+            2,
+        )?;
+        assert_eq!(flags.to_vec()?, expected.sat_flags);
+        assert_eq!(best.to_vec()?, [expected.best_score]);
+        assert_eq!(walker.to_vec()?, [expected.best_walker]);
+        let mut output = GpuBuffer::<u8>::alloc(2)?;
+        gpu.satsolver_extract(&assignment, &walker, &mut output, 2, 257)?;
+        assert_eq!(
+            output.to_vec()?,
+            satsolver_extract_oracle(&bits, expected.best_walker, 2, 257)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn myelin_cosine_matches_host_for_opposite_and_zero_vectors() -> GpuResult<()> {
+        if !GpuContext::is_available() {
+            return Ok(());
+        }
+        use myelin_accelerator::oracle::{COSINE_ABS_TOL, cosine_similarity_batched_oracle};
+        let gpu = GpuAccelerator::new();
+        let kernel = gpu.kernels()?.get_function("cosine_similarity_batched")?;
+        let queries = [1., -1., 0.];
+        let keys = [1., -1., 0., -1., 1., 0., 0., 0., 0.];
+        let expected = cosine_similarity_batched_oracle(&queries, &keys, 1, 3, 3);
+        let q = GpuBuffer::from_slice(&queries)?;
+        let k = GpuBuffer::from_slice(&keys)?;
+        let out = GpuBuffer::<f32>::alloc(3)?;
+        let stream = GpuAccelerator::new_stream()?;
+        // SAFETY: one full warp per key, three scores, all buffers live through sync.
+        unsafe {
+            launch!(kernel<<<3u32, 32u32, 0, stream>>>(
+                q.as_device_ptr(), k.as_device_ptr(), out.as_device_ptr(), 1i32, 3i32, 3i32
+            ))
+            .unwrap();
+        }
+        stream.synchronize().unwrap();
+        for (got, want) in out.to_vec()?.iter().zip(expected) {
+            assert!((got - want).abs() < COSINE_ABS_TOL);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_temporal_state_requires_gpu() {
         let mut accelerator = GpuAccelerator::new_stub_for_tests();
         let err = accelerator.ensure_temporal_state(2048).unwrap_err();
@@ -857,81 +992,27 @@ mod tests {
     }
 
     #[test]
-    // The gpu module is gated on `cuda` at the crate root, so a
-    // `cfg_attr(not(feature = "cuda"), ...)` here could never fire. The
-    // runtime `is_available()` check below is the real guard.
-    fn test_saaq_two_pass_reduction_selects_global_best_and_tie_breaks() {
+    fn test_saaq_two_pass_reduction_selects_global_best_and_tie_breaks() -> GpuResult<()> {
         if !GpuContext::is_available() {
-            return;
+            return Ok(());
         }
-
-        let mut accelerator = GpuAccelerator::new();
-        if !accelerator.is_ready() {
-            eprintln!("Skipping SAAQ ignored test because GPU accelerator is not fully ready");
-            return;
-        }
-
-        let neuron_count = (TEMPORAL_GRID_SIZE * TEMPORAL_BLOCK_SIZE) as usize;
-        accelerator
-            .ensure_temporal_state(neuron_count)
-            .expect("temporal state should allocate");
-
-        let mut membrane = vec![0.0f32; neuron_count];
-        let mut adaptation = vec![0.0f32; neuron_count];
-        membrane[17] = 2.0;
-        membrane[5 * TEMPORAL_BLOCK_SIZE as usize + 9] = 4.5;
-
-        {
-            let state = accelerator
-                .temporal_state
+        // The final neuron contributes a 33rd partial to a one-warp reduction.
+        let tail = 32 * TEMPORAL_BLOCK_SIZE as usize;
+        let mut gpu = GpuAccelerator::new();
+        gpu.ensure_temporal_state(tail + 1)?;
+        let stream = GpuAccelerator::new_stream()?;
+        let mut membrane = vec![0.; tail + 1];
+        membrane[11] = 3.;
+        for (score, expected) in [(4.5, tail), (3., 11)] {
+            membrane[tail] = score;
+            gpu.temporal_state
                 .as_mut()
-                .expect("temporal state should exist");
-            state
+                .unwrap()
                 .membrane
-                .upload(&membrane)
-                .expect("membrane upload should succeed");
-            state
-                .adaptation
-                .upload(&adaptation)
-                .expect("adaptation upload should succeed");
+                .upload(&membrane)?;
+            let best = gpu.saaq_find_best_walker(&stream, gpu.resident_state()?)?;
+            assert_eq!(best as usize, expected);
         }
-
-        let stream = GpuAccelerator::new_stream().expect("stream should create");
-        let best = accelerator
-            .saaq_find_best_walker(&stream, neuron_count)
-            .expect("SAAQ reduction should succeed");
-        assert_eq!(best, 5 * TEMPORAL_BLOCK_SIZE + 9);
-
-        // Synchronize stream to ensure first reduction completes
-        stream
-            .synchronize()
-            .expect("stream synchronization should succeed");
-
-        membrane.fill(0.0);
-        adaptation.fill(0.0);
-        membrane[11] = 3.0;
-        membrane[3 * TEMPORAL_BLOCK_SIZE as usize + 4] = 3.0;
-
-        // Re-upload cleared values to ensure GPU memory is reset
-        {
-            let state = accelerator
-                .temporal_state
-                .as_mut()
-                .expect("temporal state should exist");
-            state
-                .membrane
-                .upload(&membrane)
-                .expect("membrane upload should succeed");
-            state
-                .adaptation
-                .upload(&adaptation)
-                .expect("adaptation upload should succeed");
-        }
-
-        let stream = GpuAccelerator::new_stream().expect("stream should create");
-        let tie_best = accelerator
-            .saaq_find_best_walker(&stream, neuron_count)
-            .expect("SAAQ reduction should succeed");
-        assert_eq!(tie_best, 11);
+        Ok(())
     }
 }

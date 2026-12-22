@@ -20,7 +20,7 @@ Status legend: `reference` · `stabilizing` · `proven` · `frozen`
 | `src/funnel.rs` | reference | `Limen-Neural/neuromod` (`SparseGifHiddenLayer` only) | CPU GIF hidden layer is still shared with the broader runtime and validation path. #157 upstream-first (per #143): the SoA layer + batched `run()` shipped in neuromod 0.7.0 as `neuromod::gif_layer::SparseGifHiddenLayer` (Limen-Neural/neuromod#101), with bit-exact Corinth parity vectors pinned to this file (Limen-Neural/neuromod#144). neuromod reconstructs Corinth's fan-in topology through `from_topology` rather than porting the index formula. `src/funnel_neuromod_parity.rs` replays that fixture against the local copy so drift fails `--lib` tests. **The local copy stays**; adoption (pub-use façade, delete local impl) is a separate follow-up issue, gated on CPU-only buildability, the `NeuroModulators` collision from #143, and REPEAT_COUNT=2 determinism. `SignedSplitBankBridge` and `TelemetryFunnel` stay here. |
 | `src/telemetry.rs` | stabilizing | `rmems-telemetry` | Telemetry encoding surface is small and stable. `TelemetrySnapshot` carries physical telemetry channels and timestamps. |
 | `src/latent.rs` | stabilizing | `rmems-latent` | Dual-SAAQ emission is in place. Determinism and campaign validation remain the main graduation gate. |
-| `src/gpu/*` | reference | `rmems-gpu` | Kernel sources and cust wrappers remain coupled to the reference repo build/runtime assumptions. Promotion is still blocked on portability and validation breadth. |
+| `src/gpu/*` | reference | `Limen-Neural/myelin-accelerator` | Pinned Myelin 0.2.0 supplies generic CUDA sources. Corinth retains GIF, SAAQ, telemetry, legacy STDP and the driver wrappers. See #119 and #233. |
 | `src/types.rs` | stabilizing | `rmems-types` | The externally-visible vocabulary: `TelemetrySnapshot`, `ModelFamily` (21 variants), `RoutingMode`, `ProjectionMode`, `CloudModelSpec`, `EMBEDDING_DIM`. Serde aliases are load-bearing for existing matrices, so any rename is a breaking change. |
 | `src/error.rs` | stabilizing | `rmems-types` | `HybridError` is the crate-wide error type. Two `ProjectionMode` helpers in `types.rs` still return `Result<_, String>`, and `src/gpu` has an unbridged `GpuError`; unifying those is the graduation gate. |
 | `src/experiment/` | reference | `rmems-experiment` | `RunMatrix` / `ExperimentManifest` / `ExperimentSummary` — the TOML matrix and `run_manifest.json` schemas. `RunMatrix` validates the matrix as a plan: `max_runtime_minutes` / `max_disk_gib` are declared budgets, not enforced caps (no runner loads a matrix). `ExperimentBundle` and `ExperimentWarning` are declared but never constructed. |
@@ -39,7 +39,7 @@ Status legend: `reference` · `stabilizing` · `proven` · `frozen`
 - **Build modes.** `--no-default-features` is the CPU-only path and omits the
   CUDA backend. `cuda` (the default) compiles the real `sm_120` backend and
   requires `nvcc`. `gpu-stub` implies `cuda` and always produces empty fatbins
-  and a failing shim (even when `nvcc` is installed); it exposes the CUDA/cust
+  even when `nvcc` is installed. It exposes the CUDA/cust
   API but cannot execute GPU work (`GpuAccelerator::is_ready()` is false under
   `cfg(gpu_stub)`), so it is neither CUDA parity nor a hardware test. It is not
   a no-CUDA build: enabling `cust` builds `cust_raw`, whose build script calls

@@ -8,10 +8,6 @@
 //  OUT_DIR and embedded at compile time with include_bytes!. There is
 //  no runtime file-system lookup — the bytes travel with the binary.
 //
-//  Most kernels load through the fatbin/SASS path; the Blackwell-
-//  critical F16 GIF and SAAQ paths launch through a linked C ABI shim
-//  in ffi.rs instead.
-//
 //  When module load fails (typically only via the PTX-JIT fallback
 //  path) we re-run cuModuleLoadDataEx through the raw driver API to
 //  capture CU_JIT_ERROR_LOG_BUFFER / CU_JIT_INFO_LOG_BUFFER and
@@ -84,6 +80,9 @@ impl KernelModule {
                 "lif_step",
                 "lif_step_weighted",
                 "gif_step_weighted",
+                "gif_step_weighted_f16",
+                "saaq_find_best_walker",
+                "saaq_reduce_partials_f16",
                 "spike_rate",
                 "reset_membrane",
                 "stdp_update",
