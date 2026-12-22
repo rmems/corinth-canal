@@ -26,7 +26,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args().skip(1).collect();
+    // User-supplied paths and flags are inputs to validation.
+    let args: Vec<_> = env::args().skip(1).collect(); // nosemgrep: rust.lang.security.args.args
     matrix_cli::report(run(&args))
 }
 

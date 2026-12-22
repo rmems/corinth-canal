@@ -39,9 +39,12 @@ fn matrix_checks_only_enabled_runs_and_preserves_error_order() {
     matrix.runs.retain(|run| run.skip_reason.is_none());
     matrix.runs.truncate(1);
     let run = &mut matrix.runs[0];
-    run.run_id = "fixtures".into();
-    run.output_root = "tests".into();
+    run.run_id = format!("existing-output-{}", std::process::id());
+    run.output_root = env!("CARGO_TARGET_TMPDIR").into();
     run.model_id_or_path = "$CARGO_MANIFEST_DIR/Cargo.toml".into();
+    let existing_output = Path::new(&run.output_root).join(&run.run_id);
+    fs::create_dir_all(&existing_output).unwrap();
+    let run_id = run.run_id.clone();
     let mut skipped = run.clone();
     skipped.run_id = "skipped".into();
     skipped.skip_reason = Some("offline".into());
@@ -56,9 +59,10 @@ fn matrix_checks_only_enabled_runs_and_preserves_error_order() {
         validator::run(&args[..1]).unwrap(),
         "Validation passed.\n  Enabled runs: 1\n  Skipped runs: 1"
     );
-    assert!(validator::run(&args).unwrap_err().starts_with(
-        "Validation failed with 1 error(s):\n  - run 'fixtures': output directory already exists"
-    ));
+    assert!(validator::run(&args).unwrap_err().starts_with(&format!(
+        "Validation failed with 1 error(s):\n  - run '{run_id}': output directory already exists"
+    )));
+    fs::remove_dir(&existing_output).unwrap();
 
     let run = &mut matrix.runs[0];
     run.source_format = "unknown".into();
@@ -67,10 +71,12 @@ fn matrix_checks_only_enabled_runs_and_preserves_error_order() {
     fs::write(&args[0], toml::to_string(&matrix).unwrap()).unwrap();
     assert_eq!(
         validator::run(&args[..1]).unwrap_err(),
-        "Validation failed with 3 error(s):
-  - run 'fixtures': invalid source_format 'unknown' (expected gguf|safetensors|custom_artifact)
-  - run 'fixtures': invalid router_policy 'invalid' (expected protect|quantize|drop)
-  - run 'fixtures': invalid norm_policy 'invalid' (expected protect|quantize|drop)"
+        format!(
+            "Validation failed with 3 error(s):
+  - run '{run_id}': invalid source_format 'unknown' (expected gguf|safetensors|custom_artifact)
+  - run '{run_id}': invalid router_policy 'invalid' (expected protect|quantize|drop)
+  - run '{run_id}': invalid norm_policy 'invalid' (expected protect|quantize|drop)"
+        )
     );
     fs::remove_file(&args[0]).unwrap();
 }

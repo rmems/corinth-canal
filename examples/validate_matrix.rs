@@ -17,8 +17,9 @@ use std::env;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args().collect();
-    let [_, path] = args.as_slice() else {
+    // The executable name is discarded. The remaining argument is a plan path.
+    let args: Vec<_> = env::args().skip(1).collect(); // nosemgrep: rust.lang.security.args.args
+    let [path] = args.as_slice() else {
         eprintln!("Usage: validate_matrix <path/to/matrix.toml>");
         return ExitCode::FAILURE;
     };
