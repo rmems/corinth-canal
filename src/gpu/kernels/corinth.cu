@@ -238,7 +238,7 @@ void stdp_update(
 //  Computes per-neuron score = membrane[tid] - (GIF_ADAPTATION_SCALE * adaptation[tid])
 //  and finds one winning `(score, walker)` pair per block.
 //
-//  Launched with <<<8, 256>>> for exact 2048-neuron Blackwell alignment.
+//  Launched with one thread per neuron, rounded up to full 256-thread blocks.
 //  Uses warp-level max reduction (no atomics, no shared mem beyond warp). The
 //  block winner is written to a per-block partial buffer indexed by blockIdx.x.
 //
@@ -322,8 +322,8 @@ void saaq_find_best_walker(
 //  On-device SAAQ pass 2 reduction. Consumes the per-block partial winners
 //  emitted by saaq_find_best_walker and writes a single global best walker.
 //
-//  Launched with <<<1, 32>>>. Lanes >= n_partials are masked with the -1e30f
-//  sentinel so the warp reduction cannot read or compare garbage values.
+//  Launched with <<<1, 32>>>. Each lane reduces its share of the partials
+//  before the warp reduction, including grids larger than 32 blocks.
 //
 //  Params
 //    partial_scores    [n_partials] — per-block best score
@@ -343,9 +343,13 @@ void saaq_reduce_partials_f16(
     float my_score = -1e30f;
     int my_walker = 0;
 
-    if (lane < n_partials) {
-        my_score = partial_scores[lane];
-        my_walker = (int)partial_walkers[lane];
+    for (int i = lane; i < n_partials; i += WARP_SIZE) {
+        // Blocks are ordered by neuron index, so the first equal score wins.
+        float score = partial_scores[i];
+        if (i == lane || score > my_score) {
+            my_score = score;
+            my_walker = (int)partial_walkers[i];
+        }
     }
 
     for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
