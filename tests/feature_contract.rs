@@ -32,11 +32,13 @@ fn cargo_features_match_the_documented_build_contract() {
     // Corinth's dev-dependencies on a fresh library build.
     #[cfg(all(feature = "cuda", not(feature = "gpu-stub")))]
     {
-        let probe: toml::Value = toml::from_str(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/myelin-sources/Cargo.toml"
-        )))
-        .expect("parse Myelin source lookup manifest");
+        if let Some(dir) = option_env!("CORINTH_MYELIN_CU_DIR") {
+            assert!(Path::new(dir).join("spiking_network.cu").is_file());
+            return;
+        }
+        let path = Path::new(env!("OUT_DIR")).join("myelin-sources/Cargo.toml");
+        let probe: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap())
+            .expect("parse Myelin source lookup manifest");
         let deps = probe["dependencies"].as_table().unwrap();
         assert_eq!(deps.len(), 1);
         assert_eq!(deps["myelin-accelerator"]["version"], myelin["version"]);

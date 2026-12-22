@@ -97,6 +97,12 @@ locate them and compiles them with Corinth's flags. Enabling Myelin's own
 `cuda` feature would compile a second set of kernels and require nvcc in
 `gpu-stub`. The stub skips source lookup and compilation. CPU builds omit Myelin.
 
+Cargo picks up source replacement from a project `.cargo/config.toml`.
+If you supply it only via `cargo --config`, the nested offline lookup cannot
+see it. Set `CORINTH_MYELIN_CU_DIR` to the pinned crate's `cu/` directory
+to skip that lookup. For example, after `cargo vendor --versioned-dirs` use
+`CORINTH_MYELIN_CU_DIR="$PWD/vendor/myelin-accelerator-0.2.0/cu"`.
+
 ## Module map
 
 | Module | Role |
