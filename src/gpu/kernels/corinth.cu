@@ -102,7 +102,8 @@ __device__ __forceinline__ void gif_step(
 {
     extern __shared__ float s_inputs[];
 
-    // Load input spikes into shared memory (same pattern as lif_step_weighted)
+    // Each block receives n_inputs * sizeof(float) dynamic shared bytes.
+    // All threads must reach the barrier, even on a partial output block.
     for (int i = threadIdx.x; i < n_inputs; i += blockDim.x)
         s_inputs[i] = input_spikes[i];
     __syncthreads();
@@ -234,7 +235,7 @@ void stdp_update(
 //  saaq_find_best_walker
 //
 //  On-device SAAQ (Spiking Activity and Adaptive Quantization) pass 1 reduction.
-//  Computes per-neuron score = membrane[tid] - (adaptation_scale * adaptation[tid])
+//  Computes per-neuron score = membrane[tid] - (GIF_ADAPTATION_SCALE * adaptation[tid])
 //  and finds one winning `(score, walker)` pair per block.
 //
 //  Launched with <<<8, 256>>> for exact 2048-neuron Blackwell alignment.
@@ -250,7 +251,6 @@ void stdp_update(
 //    partial_scores    [gridDim.x] — output: best score per block
 //    partial_walkers   [gridDim.x] — output: best walker per block
 //    n_neurons
-//    adaptation_scale  — e.g. GIF_ADAPTATION_SCALE (0.22f)
 // ════════════════════════════════════════════════════════════════════
 extern "C" __global__
 __launch_bounds__(256)
@@ -259,8 +259,7 @@ void saaq_find_best_walker(
     const float* __restrict__ adaptation,
     float* __restrict__ partial_scores,
     unsigned int* __restrict__ partial_walkers,
-    int n_neurons,
-    float adaptation_scale)
+    int n_neurons)
 {
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -268,7 +267,7 @@ void saaq_find_best_walker(
     int my_walker = 0;
 
     if (tid < n_neurons) {
-        float score = membrane[tid] - (adaptation_scale * adaptation[tid]);
+        float score = membrane[tid] - (GIF_ADAPTATION_SCALE * adaptation[tid]);
         my_score = score;
         my_walker = tid;
     }

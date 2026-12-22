@@ -57,7 +57,6 @@ fn main() {
     let cu_dir = manifest_dir.join("src").join("gpu").join("kernels");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    println!("cargo:rerun-if-changed=src/gpu/kernels/corinth.cu");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -114,13 +113,16 @@ fn main() {
     let host_compiler = env::var_os("CUDAHOSTCXX").map(PathBuf::from);
 
     let myelin = myelin_sources();
-    println!("cargo:rerun-if-changed={}", myelin.display());
+    for include in ["common.cuh", "spiking_network.cu"] {
+        println!("cargo:rerun-if-changed={}", myelin.join(include).display());
+    }
     for &(cu_name, fatbin_name) in kernels {
         let source = if cu_name == "corinth.cu" {
             cu_dir.join(cu_name)
         } else {
             myelin.join(cu_name)
         };
+        println!("cargo:rerun-if-changed={}", source.display());
         let output = out_dir.join(fatbin_name);
 
         // -fatbin asks nvcc to emit a fat binary that bundles:
