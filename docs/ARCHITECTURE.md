@@ -107,10 +107,9 @@ Instrumented launch sites:
 | `src/model/temporal.rs` | GPU temporal loop (`prepare_gpu_temporal`, `tick_gpu_temporal`, `forward_gpu_temporal`) |
 | `src/model/telemetry_io.rs` | Shared CSV writer for GPU routing telemetry |
 | `src/moe/mod.rs` | `Router` host with routing-mode dispatch |
-| `src/moe/checkpoint.rs` | Compatibility façade re-exporting `src/moe/gguf/` |
-| `src/moe/gguf/` | GGUF parse, mmap, tensor slicing, dequantization, CUDA host register |
+| `src/moe/gguf/` | GGUF metadata, mapped slices, packed decoder adapter and CUDA host registration |
 | `src/moe/adapter.rs` | Model-family adapter resolution and tensor selection |
-| `src/moe/routing.rs` | Router math (gate scores, resampling, normalization, top-k) |
+| `src/moe/routing.rs` | Gate binding, resampling, normalization and synthetic replay |
 | `src/moe/safetensors/` | Safetensors façade: inspection/manifest (`discovery`/`json`/`paths`/`manifest`/`validate`) + HF config + mmap load (`config`/`map`) |
 | `src/projector.rs` | `ProjectionMode` spike-to-embedding projection |
 | `src/funnel.rs` | Telemetry funnel, signed split banks, GIF hidden layer |
@@ -122,36 +121,26 @@ Instrumented launch sites:
 
 ## Model loading and routing bridge
 
-The runtime model-loading interface is custom and GGUF-backed. Safetensors are
-supported as an inspection/import surface for checkpoint anatomy manifests; they
-do not replace GGUF-backed routing in the current runtime path.
+The router resolves a family, token embeddings and a gate from GGUF metadata
+or a Safetensors directory. Shared crates implement three operations.
 
-Important nuance: the adapter chooses the GPU synapse path from the selected
-tensor's actual `ggml_type`, not from the checkpoint filename or the GGUF-wide
-quantization label. Mixed-quant checkpoints are therefore expected. For
-example, a file named `...IQ4_NL.gguf` can still drive the `dequantized-q8_0`
-path when `blk.0.attn_q.weight` is stored as `Q8_0` inside the GGUF.
+- **`engram-parser`** provides GGML identifiers, half conversion and packed
+  Q8_0, Q5_K, Q6_K and internal IQ3_M_BLOCK decoding. GGUF metadata parsing
+  stays local to tolerate unused tensor types. CUDA host registration needs
+  the local copy-on-write map. See #232 for the full parser migration.
+- **`cortex-hybrid`** multiplies the normalized embedding by the gate.
+  The first dense or spiking forward binds an owned f32 matrix in
+  `[hidden, active experts]` order (512 KiB at 2048 × 64). GGUF permits a
+  prefix of the experts. Safetensors requires the exact count. Stub routing
+  skips binding.
+- **`hybrid-fusion`** scores synthetic inputs and selects top-k experts
+  after normalization. Corinth retains the replay chunk boundaries, f32
+  softmax, uniform fallback on non-finite results and spiking state.
 
-`Router`:
-
-- memory-maps GGUF checkpoints in-repo
-- resolves a supported model family from GGUF metadata
-- locates the routing tensor and token embedding tensor
-- exposes token embedding extraction for validation workflows
-- inspects `blk.0.attn_q.weight` directly when selecting the GPU synapse source
-- selects a GPU synapse source from one of:
-  - real `F16`
-  - dequantized `Q8_0`
-  - dequantized `Q5_K`
-  - dequantized `Q6_K`
-  - dequantized `IQ3_M`
-  - dequantized `INT4` (safetensors backend)
-  - `routing-f32` (GGUF fallback when no preferred tensor matched)
-  - `synthetic-fallback`
-
-  These eight strings are what land in `synapse_source()` and the diagnostics
-  JSON. `src/lib.rs` documents the priority order; treat it as the source of
-  truth rather than duplicating the list again.
+The GPU synapse source follows the selected tensor's type. For example, a
+checkpoint named `...IQ4_NL.gguf` may use `dequantized-q8_0` when
+`blk.0.attn_q.weight` is Q8_0. [src/lib.rs](../src/lib.rs) documents the
+source labels and priority used by diagnostics and run manifests.
 
 `moe::safetensors` (directory split for #116 extract boundary):
 

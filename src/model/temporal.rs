@@ -140,80 +140,12 @@ impl Model {
             return Ok(());
         }
 
-        if self.load_dequant_synapse(
-            "q8_0",
-            |r| r.dequantized_q8_0_synapse_tensor_name(),
-            |r, n| r.dequantized_q8_0_synapse_weights(n),
-            accelerator,
-            neuron_count,
-        )? {
-            return Ok(());
-        }
-        if self.load_dequant_synapse(
-            "q5_k",
-            |r| r.dequantized_q5_k_synapse_tensor_name(),
-            |r, n| r.dequantized_q5_k_synapse_weights(n),
-            accelerator,
-            neuron_count,
-        )? {
-            return Ok(());
-        }
-        if self.load_dequant_synapse(
-            "q6_k",
-            |r| r.dequantized_q6_k_synapse_tensor_name(),
-            |r, n| r.dequantized_q6_k_synapse_weights(n),
-            accelerator,
-            neuron_count,
-        )? {
-            return Ok(());
-        }
-        if self.load_dequant_synapse(
-            "iq3_m",
-            |r| r.dequantized_iq3_m_synapse_tensor_name(),
-            |r, n| r.dequantized_iq3_m_synapse_weights(n),
-            accelerator,
-            neuron_count,
-        )? {
-            return Ok(());
-        }
-        if self.load_dequant_synapse(
-            "int4",
-            |r| r.dequantized_int4_synapse_tensor_name(),
-            |r, n| r.dequantized_int4_synapse_weights(n),
-            accelerator,
-            neuron_count,
-        )? {
-            return Ok(());
-        }
-        if self.load_dequant_synapse(
-            "routing-f32",
-            |r| r.routing_f32_synapse_tensor_name(),
-            |r, n| r.routing_f32_synapse_weights(n),
-            accelerator,
-            neuron_count,
-        )? {
-            return Ok(());
+        if let Some(name) = self.router.upload_tensor_name() {
+            return self.load_dequant_synapse(name, accelerator, neuron_count);
         }
 
-        // Nothing above produced weights, so the GIF layer is about to run with
-        // an all-zero synapse matrix — i.e. zero recurrent drive.
-        //
-        // The signal for whether that is expected is whether a checkpoint is
-        // mapped at all, NOT the declared `synapse_source`. Two reasons:
-        //
-        //  - `resolve_safetensors_adapter` assigns `SyntheticFallback` to
-        //    successfully-mapped float-dtype (F16/BF16/F32) checkpoints,
-        //    because the GPU synapse loader only handles GGUF-registered
-        //    tensors today. Those are exactly the zero-drive-with-a-real-
-        //    checkpoint runs worth flagging, and they declare the synthetic
-        //    source.
-        //  - Conversely, every accessor above returns `Some` only when the
-        //    declared source matches its own quantization, so an adapter
-        //    declaring a non-synthetic source always has exactly one loadable
-        //    tensor: the chain either loads or errors. Keying the warning off
-        //    the declared source would make it unreachable.
-        //
-        // `model_path` is empty only for the synthetic stub constructor.
+        // Float Safetensors checkpoints also reach this fallback. Warn once
+        // per resident signature when a mapped model would get zero drive.
         let fallback_signature =
             synthetic_fallback_signature(self.router.model_path(), neuron_count);
         if accelerator.synapse_signature() == Some(fallback_signature.as_str()) {
@@ -244,37 +176,33 @@ impl Model {
         Ok(())
     }
 
-    /// Attempt to load a dequantized synapse tensor for the given quantization
-    /// format. Returns `Ok(true)` if weights were loaded or already present on
-    /// the GPU, `Ok(false)` if no tensor is available for this format.
     fn load_dequant_synapse(
-        &mut self,
-        label: &str,
-        get_name: fn(&crate::moe::Router) -> Option<&str>,
-        get_weights: fn(&crate::moe::Router, &str) -> crate::error::Result<Vec<f32>>,
+        &self,
+        tensor_name: &str,
         accelerator: &mut GpuAccelerator,
         neuron_count: usize,
-    ) -> GpuResult<bool> {
-        let tensor_name = match get_name(&self.router) {
-            Some(n) => n.to_owned(),
-            None => return Ok(false),
-        };
+    ) -> GpuResult<()> {
+        // Keep the original cache keys, including "dequantized-routing-f32".
+        let source = self.router.synapse_source();
+        let label = source.strip_prefix("dequantized-").unwrap_or(source);
         let signature = format!(
             "dequantized-{label}::{}::{tensor_name}",
             self.router.model_path()
         );
         if accelerator.synapse_signature() == Some(signature.as_str()) {
-            return Ok(true);
+            return Ok(());
         }
         // Never treat a resident synthetic fallback as "this dequant is
         // unavailable". That signature may belong to a previous model that
         // shared `neuron_count` (GH#191 / RM-1000). If this checkpoint names
         // a dequant tensor, load it.
-        let weights = get_weights(&self.router, &tensor_name)
+        let weights = self
+            .router
+            .synapse_weights_f32()
             .map_err(|e| GpuError::MemoryError(format!("{label} dequantization failed: {e}")))?;
         let (src_rows, src_cols) = self
             .router
-            .synapse_tensor_row_major_shape(&tensor_name)
+            .synapse_tensor_row_major_shape(tensor_name)
             .map_err(|e| {
                 GpuError::MemoryError(format!("synapse tensor shape lookup failed: {e}"))
             })?;
@@ -283,8 +211,7 @@ impl Model {
         } else {
             Self::resample_weights_to_square(&weights, neuron_count, src_rows, src_cols)
         };
-        accelerator.load_synapse_weights_named(&signature, &final_weights)?;
-        Ok(true)
+        accelerator.load_synapse_weights_named(&signature, &final_weights)
     }
 
     /// Resample a non-square weight tensor into a `[neuron_count × neuron_count]`

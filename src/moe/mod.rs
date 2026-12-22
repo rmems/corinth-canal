@@ -2,45 +2,39 @@
 //! Public MoE router API backed by a family-aware GGUF and Safetensors bridge.
 //!
 //! Private helpers live in:
-//! - `moe/gguf/` for GGUF parsing + mapped tensor access (via `checkpoint` façade)
-//! - `moe/checkpoint.rs` compatibility re-export of `gguf/`
+//! - `moe/gguf/` for GGUF parsing + mapped tensor access
 //! - `moe/adapter.rs` for model-family detection and tensor selection
 //! - `moe/routing.rs` for routing math and embedding resampling
-//! - `moe/safetensors.rs` for Safetensors header inspection, manifests, and tensor loading
+//! - `moe/safetensors/` for Safetensors header inspection, manifests, and tensor loading
 
 mod adapter;
 pub(crate) use adapter::SYNTHETIC_FALLBACK_SOURCE;
-mod checkpoint;
 mod ggml;
 mod gguf;
 mod routing;
 pub mod safetensors;
 
 use self::adapter::{ModelAdapter, SynapseSource, resolve_adapter, resolve_safetensors_adapter};
-use self::checkpoint::{
-    MappedGgufCheckpoint, extract_named_token_embedding_from_checkpoint, probe_and_map_checkpoint,
-};
+use self::gguf::{MappedGgufCheckpoint, probe_and_map_checkpoint};
 // Constants used by adapter/routing helpers in this module tree.
 use self::ggml::{
     GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ3_M_BLOCK, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
     GGML_TYPE_Q8_0,
 };
-// GGUF test fixture helpers (`moe/tests.rs`) pull these via `use super::*`.
-// GGUF fixture builders in `tests.rs` pull these via `use super::*`.
 #[cfg(test)]
-use self::ggml::{
-    GGML_TYPE_IQ3_S, GGML_TYPE_Q4_0_4_4, GGUF_MAGIC, GGUF_VALUE_TYPE_STRING,
-    GGUF_VALUE_TYPE_UINT32, GGUF_VERSION,
-};
+use self::ggml::{GGML_TYPE_IQ3_S, GGML_TYPE_Q4_0_4_4, GGUF_MAGIC, GGUF_VERSION};
 pub use self::ggml::{ggml_type_label, synapse_dequant_path_supported};
 use self::routing::{
-    checkpoint_gate_scores, normalize_l2, normalize_to_internal_embedding_dim, resample_embedding,
-    safetensors_gate_scores, softmax, synthetic_gate_scores, top_k_indices,
+    bind_gate, gate_scores, normalize_l2, normalize_to_internal_embedding_dim, resample_embedding,
+    softmax, synthetic_gate_scores,
 };
 use self::safetensors::MappedSafetensorsCheckpoint;
 use crate::error::{HybridError, Result};
 pub use crate::types::RoutingMode;
 use crate::types::{EMBEDDING_DIM, ModelFamily};
+#[cfg(test)]
+use engram_parser::{GGUF_VALUE_TYPE_STRING, GGUF_VALUE_TYPE_UINT32};
+use hybrid_fusion::top_k_indices;
 
 /// Diagnostic snapshot of the GGUF tensor that the adapter wants to use as
 /// the GPU synapse weight source for this router. Returned by
@@ -80,9 +74,6 @@ impl RouterMetadata {
     }
 
     fn from_adapter(adapter: &ModelAdapter) -> Self {
-        // Touch active dequant field map so none of the Option tensor names
-        // are dead storage (values still flow through the named accessors).
-        let _active = adapter.active_synapse_tensor_name();
         Self {
             family: adapter.family,
             architecture: adapter.architecture.clone(),
@@ -94,7 +85,9 @@ impl RouterMetadata {
             routing_tensor_name: adapter.routing_tensor.clone(),
             preferred_gpu_synapse_tensor_name: adapter.preferred_gpu_synapse_tensor.clone(),
             synapse_source: adapter.synapse_source_label().into(),
-            real_gpu_synapse_tensor_name: adapter.real_gpu_synapse_tensor.clone(),
+            real_gpu_synapse_tensor_name: adapter
+                .tensor_for(SynapseSource::Real)
+                .map(str::to_owned),
         }
     }
 }
@@ -104,19 +97,47 @@ enum CheckpointBackend {
     Safetensors(MappedSafetensorsCheckpoint),
 }
 
+struct LoadedCheckpoint {
+    backend: CheckpointBackend,
+    adapter: ModelAdapter,
+    gate: Option<cortex_hybrid::Tensor>,
+}
+
+impl LoadedCheckpoint {
+    fn open(path: &str, family_override: Option<ModelFamily>) -> Result<Self> {
+        let file = std::path::Path::new(path);
+        let (backend, adapter) = if !file.is_dir()
+            && file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            let cp = probe_and_map_checkpoint(path)?;
+            let adapter = resolve_adapter(cp.metadata(), &cp, family_override, path)?;
+            (CheckpointBackend::Gguf(cp), adapter)
+        } else {
+            let cp = MappedSafetensorsCheckpoint::from_directory(path)?;
+            let adapter = resolve_safetensors_adapter(&cp.metadata, &cp, family_override, path)?;
+            (CheckpointBackend::Safetensors(cp), adapter)
+        };
+        Ok(Self {
+            backend,
+            adapter,
+            gate: None,
+        })
+    }
+}
+
 pub struct Router {
     metadata: RouterMetadata,
-    adapter: Option<ModelAdapter>,
     model_path: String,
     num_experts: usize,
     top_k: usize,
-    loaded: bool,
     routing_mode: RoutingMode,
     expert_membranes: Vec<f32>,
     hidden_membranes: Vec<f32>,
     threshold: f32,
     decay: f32,
-    checkpoint: Option<CheckpointBackend>,
+    checkpoint: Option<LoadedCheckpoint>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,67 +189,64 @@ impl Router {
         family_override: Option<ModelFamily>,
         routing_mode: RoutingMode,
     ) -> Result<Self> {
-        if model_path.is_empty() {
-            let inferred_experts = num_experts.max(1);
-            let inferred_top_k = top_k.max(1).min(inferred_experts);
-            return Ok(Self {
-                model_path: String::new(),
-                num_experts: inferred_experts,
-                top_k: inferred_top_k,
-                loaded: false,
-                metadata: RouterMetadata::synthetic(
-                    family_override.unwrap_or(ModelFamily::Olmoe),
-                    inferred_experts,
-                    inferred_top_k,
-                ),
-                adapter: None,
-                routing_mode,
-                expert_membranes: vec![0.0; inferred_experts],
-                hidden_membranes: vec![0.0; EMBEDDING_DIM],
-                threshold: 0.75,
-                decay: 0.91,
-                checkpoint: None,
-            });
-        }
-
-        let (metadata, checkpoint, adapter) = Self::probe_and_map(model_path, family_override)?;
-        let effective_num_experts = if num_experts == 0 {
+        let (metadata, checkpoint) = if model_path.is_empty() {
+            let experts = num_experts.max(1);
+            let metadata = RouterMetadata::synthetic(
+                family_override.unwrap_or(ModelFamily::Olmoe),
+                experts,
+                top_k.clamp(1, experts),
+            );
+            (metadata, None)
+        } else {
+            let checkpoint = LoadedCheckpoint::open(model_path, family_override)?;
+            (
+                RouterMetadata::from_adapter(&checkpoint.adapter),
+                Some(checkpoint),
+            )
+        };
+        let num_experts = if num_experts == 0 {
             metadata.num_experts
         } else {
             num_experts
         };
-        if effective_num_experts > metadata.num_experts {
+        if num_experts > metadata.num_experts {
             return Err(HybridError::InvalidConfig(format!(
-                "num_experts ({effective_num_experts}) exceeds checkpoint expert_count ({})",
+                "num_experts ({num_experts}) exceeds checkpoint expert_count ({})",
                 metadata.num_experts
             )));
         }
-
-        let effective_top_k = if top_k == 0 {
-            metadata.expert_used_count.max(1).min(effective_num_experts)
+        let top_k = if top_k == 0 {
+            metadata.expert_used_count
         } else {
-            top_k.max(1).min(effective_num_experts)
+            top_k
         };
 
         Ok(Self {
             model_path: model_path.to_owned(),
-            num_experts: effective_num_experts,
-            top_k: effective_top_k,
-            loaded: true,
+            num_experts,
+            top_k: top_k.max(1).min(num_experts),
             metadata,
-            adapter: Some(adapter),
             routing_mode,
-            expert_membranes: vec![0.0; effective_num_experts],
+            expert_membranes: vec![0.0; num_experts],
             hidden_membranes: vec![0.0; EMBEDDING_DIM],
             threshold: 0.75,
             decay: 0.91,
-            checkpoint: Some(checkpoint),
+            checkpoint,
         })
     }
 
     pub fn probe_model(path: &str, family_override: Option<ModelFamily>) -> Result<RouterMetadata> {
-        let (metadata, _checkpoint, _adapter) = Self::probe_and_map(path, family_override)?;
-        Ok(metadata)
+        let checkpoint = LoadedCheckpoint::open(path, family_override)?;
+        Ok(RouterMetadata::from_adapter(&checkpoint.adapter))
+    }
+
+    fn checkpoint(&self) -> Result<&LoadedCheckpoint> {
+        self.checkpoint
+            .as_ref()
+            .ok_or_else(|| HybridError::ModelLoad {
+                path: self.model_path.clone(),
+                reason: "checkpoint not loaded".into(),
+            })
     }
 
     pub fn forward(&mut self, embedding: &[f32]) -> Result<RouterOutput> {
@@ -247,32 +265,15 @@ impl Router {
     }
 
     pub fn extract_token_embedding(&mut self, token_id: usize) -> Result<Vec<f32>> {
-        let adapter = self
-            .adapter
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        let checkpoint = self
-            .checkpoint
-            .as_mut()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        let embedding = match checkpoint {
-            CheckpointBackend::Gguf(cp) => extract_named_token_embedding_from_checkpoint(
-                cp,
-                &adapter.token_embedding_tensor,
-                &self.model_path,
-                token_id,
-            )?,
-            CheckpointBackend::Safetensors(cp) => cp.extract_token_embedding(
-                &adapter.token_embedding_tensor,
-                &self.model_path,
-                token_id,
-            )?,
+        let checkpoint = self.checkpoint()?;
+        let name = &checkpoint.adapter.token_embedding_tensor;
+        let embedding = match &checkpoint.backend {
+            CheckpointBackend::Gguf(cp) => {
+                cp.extract_token_embedding(name, &self.model_path, token_id)?
+            }
+            CheckpointBackend::Safetensors(cp) => {
+                cp.extract_token_embedding(name, &self.model_path, token_id)?
+            }
         };
         Ok(normalize_to_internal_embedding_dim(&embedding))
     }
@@ -286,7 +287,7 @@ impl Router {
                 path: self.model_path.clone(),
                 reason: "checkpoint not loaded".into(),
             })?;
-        match checkpoint {
+        match &mut checkpoint.backend {
             CheckpointBackend::Gguf(cp) => cp.registered_f16_tensor(tensor_name, &self.model_path),
             CheckpointBackend::Safetensors(_) => Err(HybridError::UnsupportedFormat(
                 "Safetensors checkpoint does not support GPU synapse registration".into(),
@@ -294,176 +295,53 @@ impl Router {
         }
     }
 
-    /// Returns the tensor name to use for Q8_0 dequantized synapse loading,
-    /// or `None` if the checkpoint does not have a compatible Q8_0 synapse
-    /// tensor (e.g. the adapter chose F16 or synthetic fallback instead).
     pub fn dequantized_q8_0_synapse_tensor_name(&self) -> Option<&str> {
-        self.adapter.as_ref().and_then(|a| {
-            (a.synapse_source == SynapseSource::DequantizedQ8_0)
-                .then(|| a.active_synapse_tensor_name())
-                .flatten()
-        })
+        self.checkpoint
+            .as_ref()?
+            .adapter
+            .tensor_for(SynapseSource::DequantizedQ8_0)
     }
 
-    /// Dequantize the named Q8_0 tensor to a flat `Vec<f32>` that can be
-    /// passed to [`GpuAccelerator::load_synapse_weights_named`].
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_q8_0_synapse_weights(&self, tensor_name: &str) -> Result<Vec<f32>> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        match checkpoint {
-            CheckpointBackend::Gguf(cp) => cp.dequantize_q8_0_tensor(tensor_name, &self.model_path),
-            CheckpointBackend::Safetensors(_) => Err(HybridError::UnsupportedFormat(
-                "Safetensors checkpoint does not support Q8_0 dequantization".into(),
-            )),
-        }
-    }
-
-    /// Returns the tensor name to use for Q5_K dequantized synapse loading,
-    /// or `None` if the checkpoint does not have a compatible Q5_K synapse
-    /// tensor (e.g. the adapter chose F16, Q8_0, or synthetic fallback instead).
     pub fn dequantized_q5_k_synapse_tensor_name(&self) -> Option<&str> {
-        self.adapter.as_ref().and_then(|a| {
-            (a.synapse_source == SynapseSource::DequantizedQ5K)
-                .then(|| a.active_synapse_tensor_name())
-                .flatten()
-        })
+        self.checkpoint
+            .as_ref()?
+            .adapter
+            .tensor_for(SynapseSource::DequantizedQ5K)
     }
 
-    /// Dequantize the named Q5_K tensor to a flat `Vec<f32>` that can be
-    /// passed to [`GpuAccelerator::load_synapse_weights_named`].
+    /// The single tensor to upload as f32, after any unpacking.
     #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_q5_k_synapse_weights(&self, tensor_name: &str) -> Result<Vec<f32>> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        match checkpoint {
-            CheckpointBackend::Gguf(cp) => cp.dequantize_q5_k_tensor(tensor_name, &self.model_path),
-            CheckpointBackend::Safetensors(_) => Err(HybridError::UnsupportedFormat(
-                "Safetensors checkpoint does not support Q5_K dequantization".into(),
-            )),
+    pub(crate) fn upload_tensor_name(&self) -> Option<&str> {
+        let adapter = &self.checkpoint.as_ref()?.adapter;
+        match adapter.synapse_source {
+            SynapseSource::Real | SynapseSource::SyntheticFallback => None,
+            _ => adapter.active_synapse_tensor_name(),
         }
     }
 
     #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_q6_k_synapse_tensor_name(&self) -> Option<&str> {
-        self.adapter.as_ref().and_then(|a| {
-            (a.synapse_source == SynapseSource::DequantizedQ6K)
-                .then(|| a.active_synapse_tensor_name())
-                .flatten()
-        })
-    }
-
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_q6_k_synapse_weights(&self, tensor_name: &str) -> Result<Vec<f32>> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        match checkpoint {
-            CheckpointBackend::Gguf(cp) => cp.dequantize_q6_k_tensor(tensor_name, &self.model_path),
-            CheckpointBackend::Safetensors(_) => Err(HybridError::UnsupportedFormat(
-                "Safetensors checkpoint does not support Q6_K dequantization".into(),
-            )),
-        }
-    }
-
-    /// Tensor name for IQ3_M dequantized synapse loading, if the adapter selected that path.
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_iq3_m_synapse_tensor_name(&self) -> Option<&str> {
-        self.adapter.as_ref().and_then(|a| {
-            (a.synapse_source == SynapseSource::DequantizedIQ3M)
-                .then(|| a.active_synapse_tensor_name())
-                .flatten()
-        })
-    }
-
-    /// Dequantize the named IQ3_M tensor to a flat `Vec<f32>` for GPU synapse load.
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_iq3_m_synapse_weights(&self, tensor_name: &str) -> Result<Vec<f32>> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        match checkpoint {
+    pub(crate) fn synapse_weights_f32(&self) -> Result<Vec<f32>> {
+        let checkpoint = self.checkpoint()?;
+        let name = self.upload_tensor_name().ok_or_else(|| {
+            HybridError::UnsupportedFormat("no f32 synapse upload for this source".into())
+        })?;
+        let path = &self.model_path;
+        match &checkpoint.backend {
+            CheckpointBackend::Safetensors(cp) => cp.extract_tensor_f32(name, path),
             CheckpointBackend::Gguf(cp) => {
-                cp.dequantize_iq3_m_tensor(tensor_name, &self.model_path)
-            }
-            CheckpointBackend::Safetensors(_) => Err(HybridError::UnsupportedFormat(
-                "Safetensors checkpoint does not support IQ3_M dequantization".into(),
-            )),
-        }
-    }
-
-    /// Tensor name for Int4 dequantized Safetensors routing/synapse, if selected.
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_int4_synapse_tensor_name(&self) -> Option<&str> {
-        self.adapter.as_ref().and_then(|a| {
-            (a.synapse_source == SynapseSource::DequantizedInt4)
-                .then(|| a.active_synapse_tensor_name())
-                .flatten()
-        })
-    }
-
-    /// Unpack INT4/I4/U4 Safetensors routing/synapse weights to f32 for GPU load.
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn dequantized_int4_synapse_weights(&self, tensor_name: &str) -> Result<Vec<f32>> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        match checkpoint {
-            CheckpointBackend::Safetensors(cp) => {
-                cp.extract_tensor_f32(tensor_name, &self.model_path)
-            }
-            CheckpointBackend::Gguf(_) => Err(HybridError::UnsupportedFormat(
-                "GGUF checkpoint does not use Safetensors Int4 synapse path".into(),
-            )),
-        }
-    }
-
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn routing_f32_synapse_tensor_name(&self) -> Option<&str> {
-        self.adapter.as_ref().and_then(|a| {
-            (a.synapse_source == SynapseSource::RoutingF32)
-                .then(|| a.active_synapse_tensor_name())
-                .flatten()
-        })
-    }
-
-    #[cfg(any(feature = "cuda", test))]
-    pub(crate) fn routing_f32_synapse_weights(&self, tensor_name: &str) -> Result<Vec<f32>> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        match checkpoint {
-            CheckpointBackend::Gguf(cp) => {
-                Ok(cp.f32_tensor(tensor_name, &self.model_path)?.to_vec())
-            }
-            CheckpointBackend::Safetensors(cp) => {
-                cp.extract_tensor_f32(tensor_name, &self.model_path)
+                let kind = match checkpoint.adapter.synapse_source {
+                    SynapseSource::RoutingF32 => return Ok(cp.f32_tensor(name, path)?.to_vec()),
+                    SynapseSource::DequantizedQ8_0 => GGML_TYPE_Q8_0,
+                    SynapseSource::DequantizedQ5K => GGML_TYPE_Q5_K,
+                    SynapseSource::DequantizedQ6K => GGML_TYPE_Q6_K,
+                    SynapseSource::DequantizedIQ3M => GGML_TYPE_IQ3_M_BLOCK,
+                    _ => {
+                        return Err(HybridError::UnsupportedFormat(
+                            "invalid GGUF synapse source".into(),
+                        ));
+                    }
+                };
+                cp.dequantize_tensor(name, path, kind)
             }
         }
     }
@@ -479,14 +357,7 @@ impl Router {
         &self,
         tensor_name: &str,
     ) -> Result<(usize, usize)> {
-        let checkpoint = self
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: self.model_path.clone(),
-                reason: "checkpoint not loaded".into(),
-            })?;
-        match checkpoint {
+        match &self.checkpoint()?.backend {
             CheckpointBackend::Gguf(cp) => {
                 let info = cp.tensor_info(tensor_name, &self.model_path)?;
                 let dims = &info.dims;
@@ -519,39 +390,7 @@ impl Router {
         }
     }
 
-    fn probe_and_map(
-        path: &str,
-        family_override: Option<ModelFamily>,
-    ) -> Result<(RouterMetadata, CheckpointBackend, ModelAdapter)> {
-        let is_safetensors = std::path::Path::new(path).is_dir()
-            || !std::path::Path::new(path)
-                .extension()
-                .map(|ext| ext.eq_ignore_ascii_case("gguf"))
-                .unwrap_or(false);
-
-        if is_safetensors {
-            let checkpoint = MappedSafetensorsCheckpoint::from_directory(path)?;
-            let adapter = resolve_safetensors_adapter(
-                &checkpoint.metadata,
-                &checkpoint,
-                family_override,
-                path,
-            )?;
-            let metadata = RouterMetadata::from_adapter(&adapter);
-            return Ok((
-                metadata,
-                CheckpointBackend::Safetensors(checkpoint),
-                adapter,
-            ));
-        }
-
-        let (_raw_metadata, checkpoint) = probe_and_map_checkpoint(path)?;
-        let adapter = resolve_adapter(checkpoint.metadata(), &checkpoint, family_override, path)?;
-        let metadata = RouterMetadata::from_adapter(&adapter);
-        Ok((metadata, CheckpointBackend::Gguf(checkpoint), adapter))
-    }
-
-    fn simulate_moe_routing(&self, embedding: &[f32]) -> Result<RouterOutput> {
+    fn simulate_moe_routing(&mut self, embedding: &[f32]) -> Result<RouterOutput> {
         let gate_scores = self.compute_gate_scores(embedding)?;
         let expert_weights = softmax(&gate_scores);
         let selected_experts = top_k_indices(&expert_weights, self.top_k);
@@ -622,29 +461,24 @@ impl Router {
         })
     }
 
-    fn compute_gate_scores(&self, embedding: &[f32]) -> Result<Vec<f32>> {
-        if let (Some(checkpoint), Some(adapter)) = (&self.checkpoint, &self.adapter) {
-            let mut routed_embedding = resample_embedding(embedding, adapter.hidden_size);
-            normalize_l2(&mut routed_embedding);
-            return match checkpoint {
-                CheckpointBackend::Gguf(cp) => checkpoint_gate_scores(
-                    cp,
-                    &self.model_path,
-                    &adapter.routing_tensor,
-                    self.num_experts,
-                    &routed_embedding,
-                ),
-                CheckpointBackend::Safetensors(cp) => safetensors_gate_scores(
-                    cp,
-                    &self.model_path,
-                    &adapter.routing_tensor,
-                    self.num_experts,
-                    &routed_embedding,
-                ),
-            };
-        }
-
-        Ok(synthetic_gate_scores(self.num_experts, embedding))
+    fn compute_gate_scores(&mut self, embedding: &[f32]) -> Result<Vec<f32>> {
+        let Some(checkpoint) = &mut self.checkpoint else {
+            return Ok(synthetic_gate_scores(self.num_experts, embedding));
+        };
+        let width = self.metadata.hidden_size;
+        let gate = match &checkpoint.gate {
+            Some(gate) => gate,
+            None => checkpoint.gate.insert(bind_gate(
+                &checkpoint.backend,
+                &self.model_path,
+                &self.metadata.routing_tensor_name,
+                width,
+                self.num_experts,
+            )?),
+        };
+        let mut input = resample_embedding(embedding, width);
+        normalize_l2(&mut input);
+        gate_scores(gate, input)
     }
 
     fn stub_output(&self) -> RouterOutput {
@@ -657,7 +491,7 @@ impl Router {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.loaded
+        self.checkpoint.is_some()
     }
 
     pub fn reset_state(&mut self) {
@@ -706,9 +540,7 @@ impl Router {
     }
 
     pub fn real_gpu_synapse_tensor_name(&self) -> Option<&str> {
-        self.adapter
-            .as_ref()
-            .and_then(|adapter| adapter.real_gpu_synapse_tensor.as_deref())
+        self.metadata.real_gpu_synapse_tensor_name.as_deref()
     }
 
     pub fn synapse_source(&self) -> &str {
@@ -724,8 +556,7 @@ impl Router {
     /// quantized GGUF models without dereferencing tensor payload bytes.
     pub fn preferred_gpu_synapse_tensor_descriptor(&self) -> Option<GpuSynapseTensorDescriptor> {
         let name = self.metadata.preferred_gpu_synapse_tensor_name.as_deref()?;
-        let checkpoint = self.checkpoint.as_ref()?;
-        match checkpoint {
+        match &self.checkpoint.as_ref()?.backend {
             CheckpointBackend::Gguf(cp) => {
                 let info = cp.tensor_info(name, &self.model_path).ok()?;
                 Some(GpuSynapseTensorDescriptor {

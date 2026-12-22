@@ -34,17 +34,10 @@ owner_notes     = "Router host; pending full five-family matrix."
 last_proven_run = ""
 
 [[component]]
-path            = "src/moe/checkpoint.rs"
-status          = "reference"
-target_repo     = "rmems-moe"
-owner_notes     = "Façade over src/moe/gguf/; needs proper test battery. Parse/mmap/packed-K-quant layer migrating to an rmems/engram-parser dependency (#115). #144 decided option 1 (upstream first): mmap + Q8_0/Q5_K/Q6_K and internal-only IQ3_M_BLOCK shipped in rmems/engram-parser#73 (closes #45); #115 is unblocked. CUDA host-register stays here. GGUF is a real dependency; safetensors is a one-way copy with no dependency."
-last_proven_run = ""
-
-[[component]]
 path            = "src/moe/gguf/"
 status          = "reference"
 target_repo     = "rmems-moe"
-owner_notes     = "Split of checkpoint: metadata, map, dequant, cuda_register. Needs format test battery. #144/#45 option 1 shipped in engram-parser#73 (mmap feature + packed Q8_0/Q5_K/Q6_K and internal-only IQ3_M_BLOCK). #115 will consume parse/mmap/packed dequant from engram-parser once adopted; CUDA host-register stays here."
+owner_notes     = "Engram supplies packed decoding and half conversion. Keep metadata, copy-on-write mapping and CUDA registration local pending #232."
 last_proven_run = ""
 
 [[component]]
@@ -58,14 +51,14 @@ last_proven_run = ""
 path            = "src/moe/routing.rs"
 status          = "stabilizing"
 target_repo     = "rmems-moe"
-owner_notes     = "Stateless math; low-risk promotion candidate."
+owner_notes     = "Cortex handles gate multiplication. Hybrid Fusion supplies synthetic scoring and top-k. Replay chunking and f32 normalization remain local."
 last_proven_run = ""
 
 [[component]]
 path            = "src/moe/safetensors/"
 status          = "reference"
 target_repo     = "rmems/engram-parser"
-owner_notes     = "Inspect half (manifest/validate/json/paths/discovery) copies into engram-parser behind its `safetensors` feature (#116, rmems/engram-parser#10); supersedes the dedicated safetensors-parser crate plan. config/map stay corinth-specific. One-way copy, no dependency in either direction; status stays reference."
+owner_notes     = "Reference inspector (#116). Corinth keeps HF config and mapped loading. The inspector is independent of the upstream copy."
 last_proven_run = ""
 
 [[component]]

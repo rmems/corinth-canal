@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Memory-mapped Safetensors loading and tensor extraction.
 
-use super::super::checkpoint::f16_to_f32;
 use super::config::HfConfig;
 use super::json::parse_json_rejecting_duplicate_keys;
 use super::manifest::{MAX_HEADER_BYTES, find_index_file, list_safetensors_files, read_index};
@@ -9,6 +8,7 @@ use super::model_load;
 use super::paths::index_shard_path;
 use super::validate::{dtype_size_bytes, expected_tensor_byte_size};
 use crate::error::{HybridError, Result};
+use engram_parser::f16_bits_to_f32 as f16_to_f32;
 use memmap2::Mmap;
 use serde_json::Value;
 use std::fs::{self, File};

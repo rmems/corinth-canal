@@ -1,90 +1,112 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Routing math and embedding resampling for the GGUF and Safetensors router bridge.
 
-use super::checkpoint::{GgufTensorInfo, MappedGgufCheckpoint};
-use super::safetensors::MappedSafetensorsCheckpoint;
+use super::CheckpointBackend;
 use crate::error::{HybridError, Result};
 use crate::types::EMBEDDING_DIM;
-use std::cmp::Ordering;
+use cortex_hybrid::{Tensor, tensor::ops::try_matmul};
+use std::borrow::Cow;
 
-pub(super) fn checkpoint_gate_scores(
-    checkpoint: &MappedGgufCheckpoint,
-    model_path: &str,
-    routing_tensor_name: &str,
-    num_experts: usize,
-    embedding: &[f32],
-) -> Result<Vec<f32>> {
-    let info = checkpoint.tensor_info(routing_tensor_name, model_path)?;
-    let weights = checkpoint.f32_tensor(routing_tensor_name, model_path)?;
-    let mut gate_scores = Vec::with_capacity(num_experts);
-    for expert_id in 0..num_experts {
-        let mut score = 0.0f32;
-        for (dim, &value) in embedding.iter().enumerate() {
-            let index = routing_weight_index(info, expert_id, dim, num_experts, embedding.len())?;
-            score += weights[index] * value;
-        }
-        gate_scores.push(score);
-    }
-    Ok(gate_scores)
+fn gate_error(error: cortex_hybrid::CortexError) -> HybridError {
+    HybridError::UnsupportedFormat(format!("routing gate: {error}"))
 }
 
-pub(super) fn safetensors_gate_scores(
-    checkpoint: &MappedSafetensorsCheckpoint,
-    model_path: &str,
-    routing_tensor_name: &str,
-    num_experts: usize,
-    embedding: &[f32],
-) -> Result<Vec<f32>> {
-    let weights = checkpoint.extract_tensor_f32(routing_tensor_name, model_path)?;
-    let info =
-        checkpoint
-            .tensor_info(routing_tensor_name)
-            .ok_or_else(|| HybridError::MissingTensor {
-                name: routing_tensor_name.to_owned(),
-                path: model_path.to_owned(),
-            })?;
-    let shape = info.1;
-    if shape.len() != 2 {
-        return Err(HybridError::UnsupportedFormat(format!(
-            "routing tensor '{routing_tensor_name}' must be rank-2, got {:?}",
-            shape
-        )));
-    }
-    let d0 = shape[0];
-    let d1 = shape[1];
-
-    let mut gate_scores = Vec::with_capacity(num_experts);
-    for expert_id in 0..num_experts {
-        let mut score = 0.0f32;
-        for (dim, &value) in embedding.iter().enumerate() {
-            let index = if d0 == embedding.len() && d1 == num_experts {
-                dim * d1 + expert_id
-            } else if d0 == num_experts && d1 == embedding.len() {
-                expert_id * d1 + dim
-            } else {
-                return Err(HybridError::UnsupportedFormat(format!(
-                    "unsupported safetensors routing tensor orientation {:?} for hidden_size={}",
-                    shape,
-                    embedding.len()
-                )));
-            };
-            score += weights[index] * value;
+/// Bind the gate once, on the first non-stub forward. Keep only the active
+/// columns in [hidden, expert] order so each tick does one row × matrix.
+pub(super) fn bind_gate(
+    checkpoint: &CheckpointBackend,
+    path: &str,
+    name: &str,
+    hidden: usize,
+    experts: usize,
+) -> Result<Tensor> {
+    let (shape, weights) = match checkpoint {
+        CheckpointBackend::Gguf(cp) => {
+            let dims = &cp.tensor_info(name, path)?.dims;
+            (dims.as_slice(), Cow::Borrowed(cp.f32_tensor(name, path)?))
         }
-        gate_scores.push(score);
+        CheckpointBackend::Safetensors(cp) => {
+            let (_, dims) = cp
+                .tensor_info(name)
+                .ok_or_else(|| HybridError::MissingTensor {
+                    name: name.to_owned(),
+                    path: path.to_owned(),
+                })?;
+            // Unlike GGUF, the Safetensors bridge requires an exact expert count.
+            if dims != [hidden, experts] && dims != [experts, hidden] {
+                return Err(HybridError::UnsupportedFormat(format!(
+                    "unsupported safetensors routing tensor orientation {dims:?} for hidden_size={hidden}"
+                )));
+            }
+            (dims, Cow::Owned(cp.extract_tensor_f32(name, path)?))
+        }
+    };
+    gate_matrix(weights, shape, hidden, experts)
+}
+
+fn gate_matrix(
+    weights: Cow<'_, [f32]>,
+    shape: &[usize],
+    hidden: usize,
+    experts: usize,
+) -> Result<Tensor> {
+    if let &[rows, cols] = shape
+        && rows.checked_mul(cols) != Some(weights.len())
+    {
+        return Err(HybridError::UnsupportedFormat(
+            "routing gate size mismatch".into(),
+        ));
     }
-    Ok(gate_scores)
+    // The original bridge gives the leading hidden dimension precedence on ties.
+    match *shape {
+        [rows, cols] if rows == hidden && cols >= experts => {
+            let active = if cols == experts {
+                weights.into_owned()
+            } else {
+                let mut active = Vec::with_capacity(rows * experts);
+                for row in weights.chunks_exact(cols) {
+                    active.extend_from_slice(&row[..experts]);
+                }
+                active
+            };
+            Tensor::try_from_vec(active, &[hidden, experts]).map_err(gate_error)
+        }
+        [rows, cols] if rows >= experts && cols == hidden => {
+            let active = if rows == experts {
+                weights.into_owned()
+            } else {
+                weights[..experts * cols].to_vec()
+            };
+            Tensor::try_from_vec(active, &[experts, hidden])
+                .and_then(|t| t.try_transpose())
+                .map_err(gate_error)
+        }
+        _ => Err(HybridError::UnsupportedFormat(format!(
+            "unsupported routing tensor orientation {shape:?} for hidden_size={hidden}"
+        ))),
+    }
+}
+
+pub(super) fn gate_scores(gate: &Tensor, embedding: Vec<f32>) -> Result<Vec<f32>> {
+    let width = embedding.len();
+    let row = Tensor::try_from_vec(embedding, &[1, width]).map_err(gate_error)?;
+    let scores = try_matmul(&row, gate).map_err(gate_error)?;
+    Ok(scores.data().to_vec())
 }
 
 pub(super) fn synthetic_gate_scores(num_experts: usize, embedding: &[f32]) -> Vec<f32> {
-    let width = embedding.len().max(1);
-    let chunk = (width / num_experts.max(1)).max(1);
-    let mut gate_scores = Vec::with_capacity(num_experts);
-    for expert_id in 0..num_experts {
-        let start = (expert_id * chunk) % width;
-        let end = (start + chunk).min(width);
-        gate_scores.push(embedding[start..end].iter().sum());
+    // Corinth drops the remainder of uneven chunks and wraps single values
+    // when there are more experts than inputs. Keep that split for replay.
+    if num_experts > embedding.len() {
+        return embedding
+            .iter()
+            .copied()
+            .cycle()
+            .take(num_experts)
+            .collect();
     }
-    gate_scores
+    let used = embedding.len() - embedding.len() % num_experts.max(1);
+    hybrid_fusion::synthetic_gate_scores(num_experts, &embedding[..used])
 }
 
 pub(super) fn softmax(scores: &[f32]) -> Vec<f32> {
@@ -104,16 +126,6 @@ pub(super) fn softmax(scores: &[f32]) -> Vec<f32> {
     exp_scores
         .into_iter()
         .map(|value| value / sum_exp)
-        .collect()
-}
-
-pub(super) fn top_k_indices(weights: &[f32], top_k: usize) -> Vec<usize> {
-    let mut indexed: Vec<(usize, f32)> = weights.iter().copied().enumerate().collect();
-    indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-    indexed
-        .into_iter()
-        .take(top_k)
-        .map(|(idx, _)| idx)
         .collect()
 }
 
@@ -162,32 +174,39 @@ pub(super) fn normalize_to_internal_embedding_dim(input: &[f32]) -> Vec<f32> {
     out
 }
 
-fn routing_weight_index(
-    tensor: &GgufTensorInfo,
-    expert_id: usize,
-    dim: usize,
-    num_experts: usize,
-    hidden_size: usize,
-) -> Result<usize> {
-    let d0 = tensor.dims[0];
-    let d1 = tensor.dims[1];
-
-    if d0 == hidden_size && d1 >= num_experts {
-        return Ok(dim * d1 + expert_id);
-    }
-    if d0 >= num_experts && d1 == hidden_size {
-        return Ok(expert_id * d1 + dim);
-    }
-
-    Err(HybridError::UnsupportedFormat(format!(
-        "unsupported routing tensor orientation {:?} for hidden_size={hidden_size}",
-        tensor.dims
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_keeps_active_experts_in_both_layouts_and_prefers_hidden_first_on_ties() {
+        for (shape, weights) in [
+            ([2, 3], &[1., 2., 99., 3., 4., 99.][..]),
+            ([3, 2], &[1., 3., 2., 4., 99., 99.][..]),
+            ([2, 2], &[1., 2., 3., 4.][..]),
+        ] {
+            let gate = gate_matrix(Cow::Borrowed(weights), &shape, 2, 2).unwrap();
+            assert_eq!(gate_scores(&gate, vec![2., -1.]).unwrap(), [-1., 0.]);
+        }
+        assert!(gate_matrix(Cow::Borrowed(&[1.; 5]), &[2, 3], 2, 2).is_err());
+    }
+
+    #[test]
+    fn synthetic_routing_preserves_uneven_chunks_and_wrapping() {
+        let input = [1., 2., 3., 4., 5.];
+        assert_eq!(synthetic_gate_scores(2, &input), [3., 7.]);
+        assert_eq!(synthetic_gate_scores(4, &input[..2]), [1., 2., 1., 2.]);
+    }
+
+    #[test]
+    fn top_k_breaks_normalized_ties_by_expert_id() {
+        for scores in [[-201., -200., 0.], [0., 0., 1.]] {
+            assert_eq!(hybrid_fusion::top_k_indices(&softmax(&scores), 2), [2, 0]);
+        }
+        let uniform = softmax(&[f32::NAN, 1., 2.]);
+        assert_eq!(uniform, [1. / 3.; 3]);
+        assert_eq!(hybrid_fusion::top_k_indices(&uniform, 2), [0, 1]);
+    }
 
     #[test]
     fn resample_embedding_preserves_target_length() {

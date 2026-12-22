@@ -77,7 +77,7 @@ Important paths:
     `prepare_gpu_temporal`, `tick_gpu_temporal`, `forward_gpu_temporal`.
 - `src/model/telemetry_io.rs`
   - Routing telemetry CSV helpers.
-- `src/moe/checkpoint.rs`
+- `src/moe/gguf/`
   - GGUF parsing, mmap access, tensor slicing, metadata.
 - `src/moe/adapter.rs`
   - Model-family adapter resolution.
@@ -138,7 +138,7 @@ Run `cargo check --no-default-features && cargo test --no-default-features` loca
 
 - Start at `src/lib.rs` for the exported crate surface.
 - Read `src/model/mod.rs` before descending into `core.rs` and `temporal.rs`.
-- Read `src/moe/mod.rs` before descending into `adapter.rs`, `checkpoint.rs`, and `routing.rs`.
+- Read `src/moe/mod.rs` before descending into `adapter.rs`, `gguf/`, and `routing.rs`.
 - Use `examples/saaq_latent_calibration.rs` as the research loop entrypoint.
 
 ## Workflow Policy
