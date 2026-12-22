@@ -24,8 +24,14 @@ Current SAAQ and model-routing GPU paths use these repo entry points:
 | Accelerator wrapper | `GpuAccelerator::saaq_find_best_walker` | Runs the SAAQ on-device reduction. |
 | CUDA kernel | `project_snapshot_current` | GPU telemetry projection. |
 | CUDA kernel | `gif_step_weighted` | F32 weighted GIF temporal step. |
-| CUDA C ABI shim | `gif_step_weighted_f16` | F16 weighted GIF temporal step for GGUF-backed synapse sources. |
-| CUDA C ABI shim | `saaq_find_best_walker` | Best-walker reduction used by the GPU smoke and SAAQ paths. |
+| CUDA kernel | `gif_step_weighted_f16` | F16 weighted GIF temporal step for GGUF-backed synapse sources. |
+| CUDA kernel | `saaq_find_best_walker` + `saaq_reduce_partials_f16` | Best-walker reduction used by the GPU smoke and SAAQ paths. |
+
+Run `cargo test --locked --lib gpu::wrappers` on a CUDA device to compare
+LIF, SAT and cosine results with Myelin's scalar oracles. The weighted tick
+fixture checks both precisions against the previous launch path, including
+refractory ticks and a tie between candidates. These device tests return
+early on hosts without an available GPU.
 
 The normal `saaq_latent_calibration` loop uses `Model::tick_gpu_temporal`, so it
 does not append `snn_gpu_routing_telemetry.csv` by itself. `Model::forward_gpu_temporal`

@@ -18,6 +18,14 @@ fn cargo_features_match_the_documented_build_contract() {
     );
     assert_eq!(features["default"][0].as_str(), Some("cuda"));
     assert_eq!(features["cuda"][0].as_str(), Some("dep:cust"));
+    let myelin = &manifest["dependencies"]["myelin-accelerator"];
+    assert_eq!(myelin["version"].as_str(), Some("=0.2.0"));
+    assert_eq!(myelin["optional"].as_bool(), Some(true));
+    assert_eq!(myelin["default-features"].as_bool(), Some(false));
+    assert!(
+        myelin.get("features").is_none(),
+        "Myelin CUDA would force nvcc in gpu-stub builds"
+    );
     assert_eq!(features["gpu-stub"][0].as_str(), Some("cuda"));
 }
 
@@ -47,7 +55,7 @@ fn gpu_stub_build_script_forces_stub_before_nvcc_compilation() {
     );
     assert!(
         build_rs.contains("fn build_cuda_stub"),
-        "stub fatbin/shim wiring should live in build_cuda_stub"
+        "stub fatbin wiring should live in build_cuda_stub"
     );
     let build_contract = compact_ws(&build_rs);
     assert!(

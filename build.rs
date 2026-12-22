@@ -4,65 +4,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MYELIN_SHIM_STUB: &str = r#"
-#include <stdint.h>
-
-int myelin_launch_gif_step_weighted_f16(
-    void* stream,
-    unsigned int grid_x,
-    unsigned int block_x,
-    unsigned int shared_bytes,
-    void* membrane,
-    void* adaptation,
-    void* weights,
-    void* input_spikes,
-    void* refractory,
-    void* spikes_out,
-    int n_neurons,
-    int n_inputs)
-{
-    (void)stream;
-    (void)grid_x;
-    (void)block_x;
-    (void)shared_bytes;
-    (void)membrane;
-    (void)adaptation;
-    (void)weights;
-    (void)input_spikes;
-    (void)refractory;
-    (void)spikes_out;
-    (void)n_neurons;
-    (void)n_inputs;
-    return 1;
+// Myelin 0.2 ships the kernels in its crate archive. Resolve the exact Cargo
+// package so vendored sources work too. Never fetch from a build script.
+fn myelin_sources() -> PathBuf {
+    let output = Command::new(env::var_os("CARGO").expect("Cargo executable"))
+        .args([
+            "metadata",
+            "--format-version=1",
+            "--offline",
+            "--locked",
+            "--filter-platform",
+            &env::var("TARGET").unwrap(),
+        ])
+        .output()
+        .expect("run cargo metadata for Myelin CUDA sources");
+    assert!(
+        output.status.success(),
+        "cannot locate Myelin: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let graph: serde_json::Value = serde_json::from_slice(&output.stdout).expect("Cargo metadata");
+    let package = graph["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "myelin-accelerator" && p["version"] == "0.2.0")
+        .expect("myelin-accelerator 0.2.0 is required for CUDA");
+    Path::new(package["manifest_path"].as_str().unwrap()).with_file_name("cu")
 }
-
-int myelin_launch_saaq_find_best_walker(
-    void* stream,
-    unsigned int grid_x,
-    unsigned int block_x,
-    unsigned int shared_bytes,
-    void* membrane,
-    void* adaptation,
-    void* partial_scores,
-    void* partial_walkers,
-    void* best_walker_out,
-    int n_neurons,
-    float adaptation_scale)
-{
-    (void)stream;
-    (void)grid_x;
-    (void)block_x;
-    (void)shared_bytes;
-    (void)membrane;
-    (void)adaptation;
-    (void)partial_scores;
-    (void)partial_walkers;
-    (void)best_walker_out;
-    (void)n_neurons;
-    (void)adaptation_scale;
-    return 1;
-}
-"#;
 
 fn main() {
     // Bake the checkout SHA into the crate so manifests and telemetry stamp
@@ -88,12 +57,7 @@ fn main() {
     let cu_dir = manifest_dir.join("src").join("gpu").join("kernels");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    println!("cargo:rerun-if-changed=src/gpu/kernels/common.cuh");
-    println!("cargo:rerun-if-changed=src/gpu/kernels/spiking_network.cu");
-    println!("cargo:rerun-if-changed=src/gpu/kernels/vector_similarity.cu");
-    println!("cargo:rerun-if-changed=src/gpu/kernels/satsolver.cu");
-    println!("cargo:rerun-if-changed=src/gpu/kernels/myelin_shim.h");
-    println!("cargo:rerun-if-changed=src/gpu/kernels/myelin_shim.cu");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/corinth.cu");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -111,7 +75,7 @@ fn main() {
     // forward-compat fallback) so that the driver loads precompiled SASS by
     // default and only invokes the JIT when no exact-match SASS is found.
     let kernels: &[(&str, &str)] = &[
-        ("spiking_network.cu", "spiking_network_sm_120.fatbin"),
+        ("corinth.cu", "spiking_network_sm_120.fatbin"),
         ("vector_similarity.cu", "vector_similarity_sm_120.fatbin"),
         ("satsolver.cu", "satsolver_sm_120.fatbin"),
     ];
@@ -149,8 +113,14 @@ fn main() {
     };
     let host_compiler = env::var_os("CUDAHOSTCXX").map(PathBuf::from);
 
+    let myelin = myelin_sources();
+    println!("cargo:rerun-if-changed={}", myelin.display());
     for &(cu_name, fatbin_name) in kernels {
-        let source = cu_dir.join(cu_name);
+        let source = if cu_name == "corinth.cu" {
+            cu_dir.join(cu_name)
+        } else {
+            myelin.join(cu_name)
+        };
         let output = out_dir.join(fatbin_name);
 
         // -fatbin asks nvcc to emit a fat binary that bundles:
@@ -172,7 +142,7 @@ fn main() {
                     "0".into(),
                     "--allow-unsupported-compiler".into(),
                     "-I".into(),
-                    cu_dir.display().to_string(),
+                    myelin.display().to_string(),
                     "-o".into(),
                     output.display().to_string(),
                     source.display().to_string(),
@@ -189,9 +159,6 @@ fn main() {
             "cargo:warning=✓ compiled {cu_name} → {fatbin_name} (sm_120 SASS + compute_120 PTX)"
         );
     }
-
-    build_myelin_shim(&nvcc, host_compiler.as_deref(), &cu_dir, &out_dir);
-    emit_cuda_runtime_linking(&nvcc);
 }
 
 fn find_nvcc() -> Option<PathBuf> {
@@ -239,99 +206,10 @@ fn run_nvcc(nvcc: &Path, args: &[String], label: &str) {
     }
 }
 
-fn build_myelin_shim(nvcc: &Path, host_compiler: Option<&Path>, cu_dir: &Path, out_dir: &Path) {
-    let source = cu_dir.join("myelin_shim.cu");
-    let object = out_dir.join("myelin_shim.o");
-
-    run_nvcc(
-        nvcc,
-        &nvcc_args(
-            host_compiler,
-            &[
-                "-c".into(),
-                "-arch=sm_120".into(),
-                "-std=c++20".into(),
-                "-O3".into(),
-                "--use_fast_math".into(),
-                "--restrict".into(),
-                "--threads".into(),
-                "0".into(),
-                "--allow-unsupported-compiler".into(),
-                "-I".into(),
-                cu_dir.display().to_string(),
-                "-Xcompiler".into(),
-                "-fPIC".into(),
-                "-o".into(),
-                object.display().to_string(),
-                source.display().to_string(),
-            ],
-        ),
-        "myelin_shim.cu",
-    );
-
-    cc::Build::new()
-        .cpp(true)
-        .object(&object)
-        .compile("myelin_shim");
-    println!("cargo:warning=✓ compiled myelin_shim.cu → libmyelin_shim.a");
-}
-
 fn build_cuda_stub(kernels: &[(&str, &str)], out_dir: &Path, warning: &str) {
     println!("cargo:warning={warning}");
     for &(_, fatbin_name) in kernels {
         fs::write(out_dir.join(fatbin_name), &[] as &[u8])
             .unwrap_or_else(|e| panic!("Failed to write stub fatbin {fatbin_name}: {e}"));
     }
-    build_myelin_shim_stub(out_dir);
-}
-
-fn build_myelin_shim_stub(out_dir: &Path) {
-    let stub_path = out_dir.join("myelin_shim_stub.c");
-    fs::write(&stub_path, MYELIN_SHIM_STUB)
-        .unwrap_or_else(|e| panic!("Failed to write myelin shim stub: {e}"));
-
-    cc::Build::new().file(&stub_path).compile("myelin_shim");
-    println!("cargo:warning=✓ compiled myelin shim stub → libmyelin_shim.a");
-}
-
-fn emit_cuda_runtime_linking(nvcc: &Path) {
-    for search_dir in cuda_library_search_paths(nvcc) {
-        println!("cargo:rustc-link-search=native={}", search_dir.display());
-    }
-    println!("cargo:rustc-link-lib=dylib=cudart");
-
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        println!("cargo:rustc-link-lib=dylib=stdc++");
-    }
-}
-
-fn cuda_library_search_paths(nvcc: &Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-
-    for env_var in ["CUDA_HOME", "CUDA_PATH"] {
-        if let Some(root) = env::var_os(env_var) {
-            let root = PathBuf::from(root);
-            candidates.push(root.join("lib64"));
-            candidates.push(root.join("lib"));
-            candidates.push(root.join("targets").join("x86_64-linux").join("lib"));
-        }
-    }
-
-    if let Some(root) = nvcc.parent().and_then(|bin| bin.parent()) {
-        candidates.push(root.join("lib64"));
-        candidates.push(root.join("lib"));
-        candidates.push(root.join("targets").join("x86_64-linux").join("lib"));
-    }
-
-    candidates.push(PathBuf::from("/usr/local/cuda/lib64"));
-    candidates.push(PathBuf::from("/usr/local/cuda/lib"));
-    candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
-
-    let mut deduped = Vec::new();
-    for candidate in candidates {
-        if candidate.exists() && !deduped.iter().any(|existing| existing == &candidate) {
-            deduped.push(candidate);
-        }
-    }
-    deduped
 }

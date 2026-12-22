@@ -71,7 +71,7 @@ CUDA kernel launch failures are captured and sent to Sentry after the caller
 initializes Sentry (the examples do this via `examples/support/observability.rs`
 when `SENTRY_DSN` is configured). Each failure event includes:
 
-- Kernel name and launch type (PTX/fatbin or C ABI shim)
+- Kernel name and launch type (PTX/fatbin)
 - Grid and block dimensions
 - Shared memory allocation
 - CUDA error codes and messages
@@ -81,23 +81,21 @@ Events are fingerprinted by `[kernel_name, error_category]` for efficient
 grouping in Sentry dashboards. This telemetry is opt-in: when no Sentry client
 is active, the capture layer is a no-op and introduces no runtime overhead.
 
-Instrumented launch sites:
+All CUDA launches use `cust::launch!` and the same fatbin loader. A usable
+accelerator requires a context and loaded modules. The driver uses sm_120
+SASS with compute_120 PTX as a fallback. Module errors include JIT logs.
 
-- **PTX/fatbin kernels** (via `cust::launch!` macro):
-  - `project_snapshot_current` — telemetry projection
-  - `lif_step` — LIF neuron step
-  - `gif_step_weighted` — GIF step with F32 synapses
-  - `reset_membrane` — membrane potential reset
-  - `satsolver_extract` — SAT solution extraction
-  - `satsolver_aux_update` — SAT auxiliary update
-  - `satsolver_best_reduce_pass2` — SAT reduction pass 2
+| Source | Responsibility |
+|---|---|
+| `myelin-accelerator` 0.2.0 on crates.io | LIF, reset, spike rates, vector similarity, SAT and generic reductions |
+| `src/gpu/kernels/corinth.cu` | Telemetry projection, F32/F16 weighted GIF, two-pass SAAQ winner selection and the legacy single-launch STDP entry point |
+| `src/gpu/wrappers/` | Driver calls, resident buffers, telemetry and launch failure reporting |
 
-- **C ABI shim kernels** (Blackwell-critical F16 paths):
-  - `gif_step_weighted_f16` — GIF step with F16 synapses
-  - `saaq_find_best_walker` — SAAQ on-device reduction
-
-- **Module load failures**:
-  - Fatbin/PTX JIT compilation errors with full diagnostic logs
+The optional dependency is pinned because this build consumes the packaged
+`cu/` files. On a real CUDA build, `build.rs` uses offline Cargo metadata to
+locate them and compiles them with Corinth's flags. Enabling Myelin's own
+`cuda` feature would compile a second set of kernels and require nvcc in
+`gpu-stub`. The stub skips source lookup and compilation. CPU builds omit Myelin.
 
 ## Module map
 
