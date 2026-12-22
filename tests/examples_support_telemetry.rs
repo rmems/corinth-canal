@@ -21,15 +21,39 @@ fn campaign_receives_only_the_usable_row_count() {
         "timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w\n\
          1,20,30,40,50\n2,1e39,30,40,50\nbad\n3,21,31,41,51\n",
     );
-    let args = ["--count-usable-rows".into(), csv];
-    assert_eq!(validator::run(&args).unwrap(), "2");
-    fs::write(&args[1], "wrong header\n").unwrap();
-    assert!(
-        validator::run(&args)
-            .unwrap_err()
-            .contains("header mismatch")
+    // The campaign invokes this CPU-only command even on CUDA hosts.
+    // Check its exit status and exact stdout, including the final newline.
+    let count = || {
+        std::process::Command::new(env!("CARGO"))
+            .args([
+                "run",
+                "--locked",
+                "--offline",
+                "--quiet",
+                "--no-default-features",
+                "--example",
+                "validate_local_saaq",
+                "--",
+                "--count-usable-rows",
+                &csv,
+            ])
+            .output()
+            .expect("launch validate_local_saaq")
+    };
+    let valid = count();
+    assert_eq!(
+        valid.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
     );
-    fs::remove_file(&args[1]).unwrap();
+    assert_eq!(valid.stdout, b"2\n");
+    fs::write(&csv, "wrong header\n").unwrap();
+    let invalid = count();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("header mismatch"));
+    fs::remove_file(csv).unwrap();
 }
 
 #[test]
