@@ -57,29 +57,16 @@ bugfix that needs to apply to both the reference and the modular crate
 must be mirrored by hand — the modular crate is the source of truth once
 the component is **frozen**.
 
-## One-way extractions (no reverse dependency)
+## Checkpoint extraction boundaries
 
-The ladder above assumes a module eventually promotes into a target crate that
-`corinth-canal` may then depend on, with the modular crate becoming the source
-of truth. Two module families deliberately depart from that, in opposite
-directions:
-
-- **`src/moe/safetensors/` (inspect half) → `rmems/engram-parser`, feature
-  `safetensors`.** This is a **one-way copy from inspiration**, not a
-  promotion. `corinth-canal` will **never** take an `engram-parser` dependency
-  for safetensors: it keeps this reference copy, keeps `config`/`map`, and
-  keeps using them in the Router / `CheckpointBackend` experiment paths.
-  `engram-parser` likewise takes **no** dependency on `corinth-canal`. The
-  module therefore stays at **reference** even after the copy lands
-  downstream — "frozen" would assert a source-of-truth handoff that is not
-  happening, and the two copies are expected to diverge. Tracking: #116,
-  rmems/engram-parser#10.
-- **`src/moe/gguf/` (parse + mmap + packed K-quant) → `rmems/engram-parser`, as a real
-  dependency.** Here corinth *does* intend to consume the modular crate. #144
-  decided option 1 (upstream first): optional `mmap` feature plus Q8_0/Q5_K/Q6_K and
-  internal-only `IQ3_M_BLOCK` packed dequant shipped in rmems/engram-parser#73
-  (closes #45). #115 is unblocked and will consume that surface once adopted;
-  CUDA host-register stays here (this crate / myelin-accelerator).
+- **Safetensors inspection (#116)** remains a one-way copy. Corinth owns
+  its reference inspector, HF config and mapped loader. `cortex-hybrid`
+  enables the `engram-parser/safetensors` feature transitively. The router
+  still uses the local inspector.
+- **GGUF (#115, #232)** uses `engram-parser` directly for GGML types,
+  half conversion and packed decoding. Metadata parsing, copy-on-write
+  mapping and CUDA host registration stay in Corinth pending compatibility
+  checks.
 
 **Rule of thumb:** a status in `docs/MODULE_STATUS.md` describes *this repo's*
 readiness to hand code off. It does not by itself imply corinth will consume

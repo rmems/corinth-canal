@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-use super::checkpoint::{
-    dequantize_row_iq3_m, dequantize_row_q5_k, dequantize_row_q6_k, tensor_row_size,
-};
+use super::gguf::decode_packed;
 use super::safetensors::dtype_size_bytes;
 use super::*;
+use engram_parser::packed_row_size as tensor_row_size;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -435,7 +434,7 @@ fn test_quantized_attn_q_does_not_advertise_real_gpu_synapse_tensor() {
 
 #[test]
 fn test_preferred_synapse_descriptor_iq3s_uses_routing_f32_fallback() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
+    let gate_payload = 0.25_f32.to_le_bytes().repeat(EMBEDDING_DIM * 64);
     let path = write_temp_file(
         &build_quantized_synapse_checkpoint(gate_payload),
         "iq3-s-descriptor",
@@ -454,6 +453,14 @@ fn test_preferred_synapse_descriptor_iq3s_uses_routing_f32_fallback() {
     assert!(!descriptor.has_dequant_path);
     assert_eq!(model.real_gpu_synapse_tensor_name(), None);
     assert_eq!(model.synapse_source(), "routing-f32");
+    assert_eq!(
+        model.upload_tensor_name(),
+        Some(model.routing_tensor_name())
+    );
+    assert_eq!(
+        model.synapse_weights_f32().unwrap(),
+        vec![0.25; EMBEDDING_DIM * 64]
+    );
 
     let _ = std::fs::remove_file(path);
 }
@@ -694,7 +701,7 @@ fn test_q5_k_dequantize_full_tensor_succeeds() {
         Router::load_with_mode(path.to_str().unwrap(), 0, 0, RoutingMode::StubUniform).unwrap();
 
     let weights = model
-        .dequantized_q5_k_synapse_weights("blk.0.attn_q.weight")
+        .synapse_weights_f32()
         .expect("Q5_K dequantization must succeed");
 
     // Verify we get the expected number of elements
@@ -746,7 +753,7 @@ fn test_q6_k_dequantize_full_tensor_succeeds() {
         Router::load_with_mode(path.to_str().unwrap(), 0, 0, RoutingMode::StubUniform).unwrap();
 
     let weights = model
-        .dequantized_q6_k_synapse_weights("blk.0.attn_q.weight")
+        .synapse_weights_f32()
         .expect("Q6_K dequantization must succeed");
 
     // Verify we get the expected number of elements
@@ -809,7 +816,8 @@ fn test_q6_k_dequant_matches_gguf_py_golden() {
     let expected = golden_f32(include_bytes!(
         "../../tests/fixtures/dequant/q6_k.expected.f32"
     ));
-    let actual = dequantize_row_q6_k(blocks, expected.len()).expect("Q6_K golden row decodes");
+    let actual =
+        decode_packed(GGML_TYPE_Q6_K, blocks, &[expected.len()]).expect("Q6_K golden row decodes");
     assert_bit_exact("Q6_K", &actual, &expected);
 }
 
@@ -819,7 +827,8 @@ fn test_q5_k_dequant_matches_gguf_py_golden() {
     let expected = golden_f32(include_bytes!(
         "../../tests/fixtures/dequant/q5_k.expected.f32"
     ));
-    let actual = dequantize_row_q5_k(blocks, expected.len()).expect("Q5_K golden row decodes");
+    let actual =
+        decode_packed(GGML_TYPE_Q5_K, blocks, &[expected.len()]).expect("Q5_K golden row decodes");
     assert_bit_exact("Q5_K", &actual, &expected);
 }
 
@@ -1028,7 +1037,7 @@ fn test_iq3_m_dequantization_synthetic() {
     // scales_h: 0
 
     let row = block;
-    let dequantized = dequantize_row_iq3_m(&row, 256).unwrap();
+    let dequantized = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &row, &[256]).unwrap();
     assert_eq!(dequantized.len(), 256);
     // With d=1.0, scale=0, all values should be 0 regardless of q
     for &val in &dequantized {
@@ -1079,13 +1088,6 @@ fn test_synapse_source_label_new_variants() {
         token_embedding_tensor: "test".into(),
         routing_tensor: "test".into(),
         preferred_gpu_synapse_tensor: None,
-        real_gpu_synapse_tensor: None,
-        dequant_q8_0_synapse_tensor: None,
-        dequant_q5_k_synapse_tensor: None,
-        dequant_q6_k_synapse_tensor: None,
-        dequant_iq3_m_synapse_tensor: Some("blk.0.attn_q.weight".into()),
-        routing_f32_synapse_tensor: None,
-        dequant_int4_synapse_tensor: None,
         synapse_source: SynapseSource::DequantizedIQ3M,
         quantization: "IQ3_M".into(),
     };
@@ -1093,8 +1095,6 @@ fn test_synapse_source_label_new_variants() {
 
     let mut adapter2 = adapter.clone();
     adapter2.synapse_source = SynapseSource::DequantizedInt4;
-    adapter2.dequant_iq3_m_synapse_tensor = None;
-    adapter2.dequant_int4_synapse_tensor = Some("model.layers.0.mlp.gate.weight".into());
     adapter2.quantization = "INT4".into();
     assert_eq!(adapter2.synapse_source_label(), "dequantized-int4");
 }
@@ -1137,10 +1137,14 @@ fn test_iq3_m_full_tensor_dequantization() {
     );
 
     let path = write_temp_file(&checkpoint, "iq3_m_full");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
 
     // Test dequantize_iq3_m_tensor
-    let result = mapped.dequantize_iq3_m_tensor("blk.0.attn_q.weight", path.to_str().unwrap());
+    let result = mapped.dequantize_tensor(
+        "blk.0.attn_q.weight",
+        path.to_str().unwrap(),
+        GGML_TYPE_IQ3_M_BLOCK,
+    );
     assert!(result.is_ok());
     let dequantized = result.unwrap();
     assert_eq!(dequantized.len(), 256);
@@ -1228,21 +1232,25 @@ fn test_iq3_m_tensor_error_paths() {
     );
 
     let path = write_temp_file(&checkpoint, "iq3_m_err");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
 
     // Should fail because tensor is Q8_0, not IQ3_M
-    let result = mapped.dequantize_iq3_m_tensor("blk.0.attn_q.weight", path.to_str().unwrap());
+    let result = mapped.dequantize_tensor(
+        "blk.0.attn_q.weight",
+        path.to_str().unwrap(),
+        GGML_TYPE_IQ3_M_BLOCK,
+    );
     assert!(result.is_err());
 }
 
 #[test]
 fn test_dequantize_row_iq3_m_error_paths() {
     // Test width not divisible by 256
-    let result = dequantize_row_iq3_m(&[0u8; 111], 255);
+    let result = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &[0u8; 111], &[255]);
     assert!(result.is_err());
 
     // Test row length mismatch
-    let result = dequantize_row_iq3_m(&[0u8; 110], 256);
+    let result = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &[0u8; 110], &[256]);
     assert!(result.is_err());
 }
 
@@ -1325,7 +1333,10 @@ fn test_safetensors_synapse_shape_uses_hf_row_major() {
     // Rectangular: 8 experts × 16 hidden (not square) — wrong convention would swap to (16, 8).
     let rows = 8usize;
     let cols = 16usize;
-    let data = vec![0u8; rows * cols * 4];
+    let mut data = vec![0u8; rows * cols * 4];
+    for value in data[3 * cols * 4..4 * cols * 4].chunks_exact_mut(4) {
+        value.copy_from_slice(&1.0_f32.to_le_bytes());
+    }
     let header = serde_json::json!({
         gate: {
             "dtype": "F32",
@@ -1372,8 +1383,23 @@ fn test_safetensors_synapse_shape_uses_hf_row_major() {
     .unwrap();
 
     let path = tmp_dir.to_str().unwrap();
-    // Shape helper is on Router after successful ST load.
-    let model = super::Router::load(path, 0, 0).expect("Olmoe ST fixture must load");
+    let mut model = Router::load_with_mode(path, 0, 0, RoutingMode::DenseSim)
+        .expect("Olmoe ST fixture must load");
+    let input = [1.; EMBEDDING_DIM];
+    let first = model.forward(&input).unwrap();
+    assert_eq!(first.selected_experts, [3, 0]);
+    assert_eq!(
+        model
+            .forward(&[-1.; EMBEDDING_DIM])
+            .unwrap()
+            .selected_experts,
+        [0, 1]
+    );
+    model.reset_state();
+    assert_eq!(
+        model.forward(&input).unwrap().expert_weights,
+        first.expert_weights
+    );
     let shape = model
         .synapse_tensor_row_major_shape(gate)
         .expect("ST gate shape must be readable");
@@ -1522,7 +1548,7 @@ fn test_safetensors_int4_token_embedding() {
 }
 
 #[test]
-fn test_router_crate_private_dequant_helpers_reachable() {
+fn router_uploads_the_selected_iq3_m_tensor() {
     // Keep pub(crate) dequant helpers live under --no-default-features (no CUDA
     // temporal caller) without expanding the public Router surface (Codex).
     let mut block = vec![0u8; 111];
@@ -1554,22 +1580,15 @@ fn test_router_crate_private_dequant_helpers_reachable() {
     );
     let path = write_temp_file(&checkpoint, "iq3_m_router_helpers");
     let model = super::Router::load(path.to_str().unwrap(), 0, 0).unwrap();
-    assert_eq!(
-        model.dequantized_iq3_m_synapse_tensor_name(),
-        Some("blk.0.attn_q.weight")
-    );
-    let weights = model
-        .dequantized_iq3_m_synapse_weights("blk.0.attn_q.weight")
-        .unwrap();
+    assert_eq!(model.upload_tensor_name(), Some("blk.0.attn_q.weight"));
+    let weights = model.synapse_weights_f32().unwrap();
     assert_eq!(weights.len(), 256);
     // Inactive paths return None / error cleanly.
-    assert!(model.dequantized_q6_k_synapse_tensor_name().is_none());
-    assert!(model.dequantized_int4_synapse_tensor_name().is_none());
-    assert!(model.dequantized_int4_synapse_weights("nope").is_err());
-    assert!(model.routing_f32_synapse_tensor_name().is_none());
-    assert!(model.routing_f32_synapse_weights("nope").is_err());
-    let _ = model.dequantized_q8_0_synapse_weights("blk.0.attn_q.weight");
-    let _ = std::fs::remove_file(&path);
+    assert_eq!(model.synapse_source(), "dequantized-iq3_m");
+    assert!(model.dequantized_q8_0_synapse_tensor_name().is_none());
+    assert!(model.dequantized_q5_k_synapse_tensor_name().is_none());
+    drop(model);
+    std::fs::remove_file(path).expect("remove IQ3_M router fixture");
 }
 
 #[test]
@@ -1605,7 +1624,7 @@ fn test_adapter_resolve_iq3_m_block_gguf() {
     );
 
     let path = write_temp_file(&checkpoint, "iq3_m_adapter");
-    let (_metadata, mut mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mut mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     mapped.set_quantization_for_test("IQ3_M".into());
 
     let adapter =
@@ -1616,10 +1635,10 @@ fn test_adapter_resolve_iq3_m_block_gguf() {
         super::adapter::SynapseSource::DequantizedIQ3M
     );
     assert_eq!(
-        adapter.dequant_iq3_m_synapse_tensor.as_deref(),
+        adapter.tensor_for(SynapseSource::DequantizedIQ3M),
         Some("blk.0.attn_q.weight")
     );
-    assert!(adapter.routing_f32_synapse_tensor.is_none());
+    assert!(adapter.tensor_for(SynapseSource::RoutingF32).is_none());
     assert_eq!(adapter.quantization, "IQ3_M");
 }
 
@@ -1654,7 +1673,7 @@ fn test_adapter_resolve_tok_embeddings_fallback() {
     );
 
     let path = write_temp_file(&checkpoint, "tok-embeddings-fallback");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let adapter =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap())
             .unwrap();
@@ -1668,7 +1687,7 @@ fn test_adapter_resolve_tok_embeddings_fallback() {
         adapter.synapse_source,
         super::adapter::SynapseSource::RoutingF32
     );
-    assert!(adapter.dequant_iq3_m_synapse_tensor.is_none());
+    assert!(adapter.tensor_for(SynapseSource::DequantizedIQ3M).is_none());
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1704,7 +1723,7 @@ fn test_adapter_resolve_tok_embeddings_unsupported_type() {
     );
 
     let path = write_temp_file(&checkpoint, "tok-embeddings-unsupported");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -1745,7 +1764,7 @@ fn test_adapter_resolve_token_embedding_invalid_rank() {
     );
 
     let path = write_temp_file(&checkpoint, "token-embedding-invalid-rank");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -1786,7 +1805,7 @@ fn test_adapter_resolve_token_embedding_mismatched_width() {
     );
 
     let path = write_temp_file(&checkpoint, "token-embedding-mismatched-width");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -1827,7 +1846,7 @@ fn test_adapter_resolve_token_embedding_zero_vocab() {
     );
 
     let path = write_temp_file(&checkpoint, "token-embedding-zero-vocab");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -1872,7 +1891,7 @@ fn test_adapter_resolve_token_embedding_q8_0_misaligned_width() {
     );
 
     let path = write_temp_file(&checkpoint, "token-embedding-q8-misaligned");
-    let (_metadata, mut mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mut mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     mapped.set_numeric_for_test("olmoe.embedding_length", Some(hidden_size as u64));
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
@@ -1913,14 +1932,15 @@ fn test_adapter_does_not_treat_wire_type_31_as_iq3_m() {
     );
 
     let path = write_temp_file(&checkpoint, "type31_not_iq3m");
-    let (metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let adapter =
-        super::adapter::resolve_adapter(&metadata, &mapped, None, path.to_str().unwrap()).unwrap();
+        super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap())
+            .unwrap();
     assert_ne!(
         adapter.synapse_source,
         super::adapter::SynapseSource::DequantizedIQ3M
     );
-    assert!(adapter.dequant_iq3_m_synapse_tensor.is_none());
+    assert!(adapter.tensor_for(SynapseSource::DequantizedIQ3M).is_none());
     assert_eq!(
         adapter.synapse_source,
         super::adapter::SynapseSource::RoutingF32
@@ -1952,7 +1972,7 @@ fn test_adapter_resolve_token_embedding_missing() {
     );
 
     let path = write_temp_file(&checkpoint, "token-embedding-missing");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -1986,7 +2006,7 @@ fn test_adapter_resolve_routing_missing() {
     );
 
     let path = write_temp_file(&checkpoint, "routing-missing");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -2027,7 +2047,7 @@ fn test_adapter_resolve_routing_wrong_type() {
     );
 
     let path = write_temp_file(&checkpoint, "routing-wrong-type");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -2068,7 +2088,7 @@ fn test_adapter_resolve_routing_insufficient_experts() {
     );
 
     let path = write_temp_file(&checkpoint, "routing-insufficient-experts");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -2110,7 +2130,7 @@ fn test_adapter_resolve_routing_invalid_orientation() {
     );
 
     let path = write_temp_file(&checkpoint, "routing-invalid-orientation");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let result =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap());
 
@@ -2152,7 +2172,7 @@ fn test_adapter_resolve_quantized_synapse_rank_not_two() {
     );
 
     let path = write_temp_file(&checkpoint, "quantized-rank-not-two");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     let adapter =
         super::adapter::resolve_adapter(mapped.metadata(), &mapped, None, path.to_str().unwrap())
             .unwrap();
@@ -2162,7 +2182,7 @@ fn test_adapter_resolve_quantized_synapse_rank_not_two() {
         super::adapter::SynapseSource::RoutingF32
     );
     assert_eq!(
-        adapter.routing_f32_synapse_tensor.as_deref(),
+        adapter.tensor_for(SynapseSource::RoutingF32),
         Some("blk.0.ffn_gate_inp.weight")
     );
     let _ = std::fs::remove_file(&path);
@@ -2197,7 +2217,7 @@ fn build_standard_adapter_gguf() -> Vec<u8> {
 fn assert_topology_key_required(key: &str, fixture_name: &str, expected_fragment: &str) {
     let checkpoint = build_standard_adapter_gguf();
     let path = write_temp_file(&checkpoint, fixture_name);
-    let (_metadata, mut mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mut mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     mapped.set_numeric_for_test(key, None);
 
     let result =
@@ -2249,13 +2269,6 @@ fn test_synapse_source_label_synthetic_fallback() {
         token_embedding_tensor: "token_embd.weight".to_owned(),
         routing_tensor: "blk.0.ffn_gate_inp.weight".to_owned(),
         preferred_gpu_synapse_tensor: None,
-        real_gpu_synapse_tensor: None,
-        dequant_q8_0_synapse_tensor: None,
-        dequant_q5_k_synapse_tensor: None,
-        dequant_q6_k_synapse_tensor: None,
-        dequant_iq3_m_synapse_tensor: None,
-        routing_f32_synapse_tensor: None,
-        dequant_int4_synapse_tensor: None,
         synapse_source: super::adapter::SynapseSource::SyntheticFallback,
         quantization: "Q8_0".to_owned(),
     };
@@ -2296,9 +2309,13 @@ fn test_iq3_m_multi_row_dequantization() {
     );
 
     let path = write_temp_file(&checkpoint, "iq3_m_multi");
-    let (_metadata, mapped) = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
+    let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
 
-    let result = mapped.dequantize_iq3_m_tensor("blk.0.attn_q.weight", path.to_str().unwrap());
+    let result = mapped.dequantize_tensor(
+        "blk.0.attn_q.weight",
+        path.to_str().unwrap(),
+        GGML_TYPE_IQ3_M_BLOCK,
+    );
     assert!(result.is_ok());
     let dequantized = result.unwrap();
     assert_eq!(dequantized.len(), 512);

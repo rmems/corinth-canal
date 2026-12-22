@@ -2,17 +2,14 @@
 //! Mapped GGUF checkpoint access, probe/mmap, and tensor extraction.
 
 use super::super::ggml::{
-    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ3_M_BLOCK, GGML_TYPE_IQ3_S, GGML_TYPE_Q5_K,
-    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ3_S, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
 };
 #[cfg(feature = "cuda")]
 use super::cuda_register::RegisteredTensorSliceU16;
-use super::dequant::{
-    dequantize_row_iq3_m, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0,
-    f16_to_f32, tensor_row_size,
-};
+use super::dequant::decode_packed;
 use super::metadata::{GgufMetadata, GgufTensorInfo, parse_checkpoint_layout};
 use crate::error::{HybridError, Result};
+use engram_parser::{f16_bits_to_f32, packed_row_size};
 use memmap2::{MmapMut, MmapOptions};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -43,63 +40,41 @@ impl Drop for MappedGgufCheckpoint {
     }
 }
 
-pub(in crate::moe) fn extract_named_token_embedding_from_checkpoint(
-    checkpoint: &mut MappedGgufCheckpoint,
-    tensor_name: &str,
-    path: &str,
-    token_id: usize,
-) -> Result<Vec<f32>> {
-    checkpoint.extract_token_embedding(tensor_name, path, token_id)
-}
-
 impl MappedGgufCheckpoint {
-    fn extract_token_embedding(
-        &mut self,
+    pub(in crate::moe) fn extract_token_embedding(
+        &self,
         tensor_name: &str,
         path: &str,
         token_id: usize,
     ) -> Result<Vec<f32>> {
-        let info = self.tensor_info(tensor_name, path)?.clone();
-        if info.dims.is_empty() {
+        let info = self.tensor_info(tensor_name, path)?;
+        let &[width, rows] = info.dims.as_slice() else {
             return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{tensor_name}' has no dimensions"
+                "tensor '{tensor_name}' must be rank-2"
             )));
+        };
+        if token_id >= rows {
+            return Err(HybridError::InputLengthMismatch {
+                expected: rows,
+                got: token_id,
+            });
         }
-        let d0 = info.dims[0];
-        let d1 = info.dims.get(1).copied().unwrap_or(0);
-
         match info.ggml_type {
             GGML_TYPE_F32 => {
                 let weights = self.f32_tensor(tensor_name, path)?;
-                if token_id >= d1 {
-                    return Err(HybridError::InputLengthMismatch {
-                        expected: d1,
-                        got: token_id,
-                    });
-                }
-                Ok(weights[token_id * d0..token_id * d0 + d0].to_vec())
+                Ok(weights[token_id * width..(token_id + 1) * width].to_vec())
             }
             GGML_TYPE_F16 => {
-                let values = self.u16_tensor_values(&info, path, tensor_name)?;
-                if token_id >= d1 {
-                    return Err(HybridError::InputLengthMismatch {
-                        expected: d1,
-                        got: token_id,
-                    });
-                }
-                Ok(values[token_id * d0..token_id * d0 + d0]
-                    .iter()
-                    .map(|&b| f16_to_f32(b))
+                let bytes = self.tensor_bytes(info, 2, info.n_elements, path, tensor_name)?;
+                let row = &bytes[token_id * width * 2..(token_id + 1) * width * 2];
+                Ok(row
+                    .chunks_exact(2)
+                    .map(|b| f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
                     .collect())
             }
-            GGML_TYPE_Q8_0 => {
-                dequantize_row_q8_0(self.row_bytes(&info, token_id, path, tensor_name)?, d0)
-            }
-            GGML_TYPE_Q5_K => {
-                dequantize_row_q5_k(self.row_bytes(&info, token_id, path, tensor_name)?, d0)
-            }
-            GGML_TYPE_Q6_K => {
-                dequantize_row_q6_k(self.row_bytes(&info, token_id, path, tensor_name)?, d0)
+            GGML_TYPE_Q8_0 | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K => {
+                let bytes = self.packed_bytes(info, token_id, 1, path, tensor_name)?;
+                decode_packed(info.ggml_type, bytes, &[width])
             }
             GGML_TYPE_IQ3_S => Err(HybridError::UnsupportedFormat(format!(
                 "tensor '{tensor_name}' uses IQ3_S token embeddings; checkpoint-backed token embedding extraction is unsupported for this quantization"
@@ -111,9 +86,7 @@ impl MappedGgufCheckpoint {
     }
 }
 
-pub(in crate::moe) fn probe_and_map_checkpoint(
-    path: &str,
-) -> Result<(GgufMetadata, MappedGgufCheckpoint)> {
+pub(in crate::moe) fn probe_and_map_checkpoint(path: &str) -> Result<MappedGgufCheckpoint> {
     let file = OpenOptions::new()
         .read(true)
         .open(path)
@@ -134,16 +107,13 @@ pub(in crate::moe) fn probe_and_map_checkpoint(
 
     let parsed = parse_checkpoint_layout(&mmap, path)?;
 
-    Ok((
-        parsed.metadata.clone(),
-        MappedGgufCheckpoint {
-            mmap,
-            tensors: parsed.tensors,
-            #[cfg(feature = "cuda")]
-            registered_gpu_synapse: None,
-            metadata: parsed.metadata,
-        },
-    ))
+    Ok(MappedGgufCheckpoint {
+        mmap,
+        tensors: parsed.tensors,
+        #[cfg(feature = "cuda")]
+        registered_gpu_synapse: None,
+        metadata: parsed.metadata,
+    })
 }
 
 impl MappedGgufCheckpoint {
@@ -166,14 +136,11 @@ impl MappedGgufCheckpoint {
     }
 
     pub(in crate::moe) fn find_first_tensor_with_suffix(&self, suffix: &str) -> Option<&str> {
-        let mut matches: Vec<&str> = self
-            .tensors
+        self.tensors
             .keys()
             .map(String::as_str)
             .filter(|name| name.ends_with(suffix))
-            .collect();
-        matches.sort_unstable_by_key(|name| tensor_block_sort_key(name));
-        matches.into_iter().next()
+            .min_by_key(|name| tensor_block_sort_key(name))
     }
 
     pub(in crate::moe) fn tensor_info<'a>(
@@ -198,26 +165,8 @@ impl MappedGgufCheckpoint {
             )));
         }
 
+        let bytes = self.tensor_bytes(info, size_of::<f32>(), info.n_elements, path, name)?;
         let start = info.absolute_offset;
-        let byte_len = info
-            .n_elements
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{name}' byte length overflow"),
-            })?;
-        let end = start
-            .checked_add(byte_len)
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{name}' end offset overflow"),
-            })?;
-        if end > self.mmap.len() {
-            return Err(HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{name}' extends beyond mapped file"),
-            });
-        }
         if !start.is_multiple_of(std::mem::align_of::<f32>()) {
             return Err(HybridError::ModelLoad {
                 path: path.to_owned(),
@@ -225,88 +174,43 @@ impl MappedGgufCheckpoint {
             });
         }
 
-        // SAFETY: `start` is a valid byte offset into the mmap and `end` is
-        // checked against `mmap.len()` above.  F32 alignment is guaranteed
-        // because GGUF aligns all tensor data to at least 32 bytes (enforced
-        // by the `alignment` field parsed from the file header).  The returned
-        // slice borrows `self` for lifetime `'a`, keeping the mmap alive.
-        let ptr = unsafe { self.mmap.as_ptr().add(start) as *const f32 };
-        Ok(unsafe { slice::from_raw_parts(ptr, info.n_elements) })
+        // SAFETY: tensor_bytes checked the complete range and the offset is
+        // aligned. Every f32 bit pattern is valid. The slice borrows the mmap.
+        Ok(unsafe { slice::from_raw_parts(bytes.as_ptr().cast(), info.n_elements) })
     }
 
-    fn u16_tensor_values(
+    fn tensor_bytes(
         &self,
         info: &GgufTensorInfo,
+        stride: usize,
+        count: usize,
         path: &str,
-        tensor_name: &str,
-    ) -> Result<Vec<u16>> {
-        let byte_start = info.absolute_offset;
-        let byte_len = info
-            .n_elements
-            .checked_mul(std::mem::size_of::<u16>())
+        name: &str,
+    ) -> Result<&[u8]> {
+        let start = info.absolute_offset;
+        stride
+            .checked_mul(count)
+            .and_then(|len| start.checked_add(len))
+            .and_then(|end| self.mmap.get(start..end))
             .ok_or_else(|| HybridError::ModelLoad {
                 path: path.to_owned(),
-                reason: format!("tensor '{tensor_name}' byte length overflow"),
-            })?;
-        let byte_end = byte_start
-            .checked_add(byte_len)
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{tensor_name}' end offset overflow"),
-            })?;
-        if byte_end > self.mmap.len() {
-            return Err(HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{tensor_name}' extends beyond mapped file"),
-            });
-        }
-        Ok(self.mmap[byte_start..byte_end]
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect())
+                reason: format!("tensor '{name}' extends beyond mapped file"),
+            })
     }
 
-    fn row_bytes<'a>(
-        &'a self,
+    fn packed_bytes(
+        &self,
         info: &GgufTensorInfo,
-        row_idx: usize,
+        first: usize,
+        count: usize,
         path: &str,
-        tensor_name: &str,
-    ) -> Result<&'a [u8]> {
-        let n_rows = info.dims.get(1).copied().unwrap_or(0);
-        if row_idx >= n_rows {
-            return Err(HybridError::InputLengthMismatch {
-                expected: n_rows,
-                got: row_idx,
-            });
-        }
-
-        let row_size = tensor_row_size(info.ggml_type, info.dims[0])?;
-        let start =
-            info.absolute_offset
-                .checked_add(row_idx.checked_mul(row_size).ok_or_else(|| {
-                    HybridError::ModelLoad {
-                        path: path.to_owned(),
-                        reason: format!("tensor '{tensor_name}' row offset overflow"),
-                    }
-                })?)
-                .ok_or_else(|| HybridError::ModelLoad {
-                    path: path.to_owned(),
-                    reason: format!("tensor '{tensor_name}' row offset overflow"),
-                })?;
-        let end = start
-            .checked_add(row_size)
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{tensor_name}' row end offset overflow"),
-            })?;
-        if end > self.mmap.len() {
-            return Err(HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{tensor_name}' row extends beyond mapped file"),
-            });
-        }
-        Ok(&self.mmap[start..end])
+        name: &str,
+    ) -> Result<&[u8]> {
+        let stride = packed_row_size(info.ggml_type, info.dims[0])
+            .map_err(|e| HybridError::UnsupportedFormat(e.to_string()))?;
+        // Callers request one validated token or the entire rank-2 tensor.
+        let bytes = self.tensor_bytes(info, stride, first + count, path, name)?;
+        Ok(&bytes[first * stride..])
     }
 
     #[cfg(feature = "cuda")]
@@ -351,159 +255,24 @@ impl MappedGgufCheckpoint {
             .as_slice())
     }
 
-    /// Dequantize a full Q8_0 tensor to a flat `Vec<f32>`.
-    ///
-    /// Iterates over every row of the tensor and applies the Q8_0
-    /// block-scale dequantization, producing `dims[0] * dims[1]` output
-    /// elements laid out row-major. `dims[0]` must be divisible by 32.
-    #[allow(dead_code)]
-    pub(in crate::moe) fn dequantize_q8_0_tensor(
+    #[cfg(any(feature = "cuda", test))]
+    pub(in crate::moe) fn dequantize_tensor(
         &self,
         name: &str,
         path: &str,
+        expected_type: u32,
     ) -> Result<Vec<f32>> {
-        let info = self.tensor_info(name, path)?.clone();
-        if info.ggml_type != GGML_TYPE_Q8_0 {
+        let info = self.tensor_info(name, path)?;
+        if info.ggml_type != expected_type || info.dims.len() != 2 {
             return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' must be Q8_0, got ggml_type={}",
+                "expected rank-2 tensor '{name}' of type {}, got {:?} type {}",
+                engram_parser::ggml_type_label(expected_type),
+                info.dims,
                 info.ggml_type
             )));
         }
-        if info.dims.is_empty() {
-            return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' has no dimensions"
-            )));
-        }
-        let width = info.dims[0];
-        let n_rows = info.dims.get(1).copied().unwrap_or(1);
-        let capacity = width
-            .checked_mul(n_rows)
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{name}' element count overflow ({width}×{n_rows})"),
-            })?;
-        let mut out = Vec::with_capacity(capacity);
-        for row in 0..n_rows {
-            let row_bytes = self.row_bytes(&info, row, path, name)?;
-            let dequantized = dequantize_row_q8_0(row_bytes, width)?;
-            out.extend_from_slice(&dequantized);
-        }
-        Ok(out)
-    }
-
-    /// Dequantize a full Q5_K tensor to a flat `Vec<f32>`.
-    ///
-    /// Iterates over every row of the tensor and applies the Q5_K
-    /// block-scale dequantization, producing `dims[0] * dims[1]` output
-    /// elements laid out row-major. `dims[0]` must be divisible by 256.
-    #[allow(dead_code)]
-    pub(in crate::moe) fn dequantize_q5_k_tensor(
-        &self,
-        name: &str,
-        path: &str,
-    ) -> Result<Vec<f32>> {
-        let info = self.tensor_info(name, path)?.clone();
-        if info.ggml_type != GGML_TYPE_Q5_K {
-            return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' must be Q5_K, got ggml_type={}",
-                info.ggml_type
-            )));
-        }
-        if info.dims.is_empty() {
-            return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' has no dimensions"
-            )));
-        }
-        let width = info.dims[0];
-        let n_rows = info.dims.get(1).copied().unwrap_or(1);
-        let capacity = width
-            .checked_mul(n_rows)
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{name}' element count overflow ({width}×{n_rows})"),
-            })?;
-        let mut out = Vec::with_capacity(capacity);
-        for row in 0..n_rows {
-            let row_bytes = self.row_bytes(&info, row, path, name)?;
-            let dequantized = dequantize_row_q5_k(row_bytes, width)?;
-            out.extend_from_slice(&dequantized);
-        }
-        Ok(out)
-    }
-
-    #[allow(dead_code)]
-    pub(in crate::moe) fn dequantize_q6_k_tensor(
-        &self,
-        name: &str,
-        path: &str,
-    ) -> Result<Vec<f32>> {
-        let info = self.tensor_info(name, path)?.clone();
-        if info.ggml_type != GGML_TYPE_Q6_K {
-            return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' must be Q6_K, got ggml_type={}",
-                info.ggml_type
-            )));
-        }
-        if info.dims.is_empty() {
-            return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' has no dimensions"
-            )));
-        }
-        let width = info.dims[0];
-        let n_rows = info.dims.get(1).copied().unwrap_or(1);
-        let capacity = width
-            .checked_mul(n_rows)
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{name}' element count overflow ({width}x{n_rows})"),
-            })?;
-        let mut out = Vec::with_capacity(capacity);
-        for row in 0..n_rows {
-            let row_bytes = self.row_bytes(&info, row, path, name)?;
-            let dequantized = dequantize_row_q6_k(row_bytes, width)?;
-            out.extend_from_slice(&dequantized);
-        }
-        Ok(out)
-    }
-
-    /// Dequantize a full IQ3_M tensor to a flat `Vec<f32>`.
-    ///
-    /// Iterates over every row of the tensor and applies the IQ3_M
-    /// block-scale dequantization, producing `dims[0] * dims[1]` output
-    /// elements laid out row-major. `dims[0]` must be divisible by 256.
-    #[allow(dead_code)]
-    pub(in crate::moe) fn dequantize_iq3_m_tensor(
-        &self,
-        name: &str,
-        path: &str,
-    ) -> Result<Vec<f32>> {
-        let info = self.tensor_info(name, path)?.clone();
-        if info.ggml_type != GGML_TYPE_IQ3_M_BLOCK {
-            return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' must be IQ3_M block layout (internal type), got ggml_type={}",
-                info.ggml_type
-            )));
-        }
-        if info.dims.is_empty() {
-            return Err(HybridError::UnsupportedFormat(format!(
-                "tensor '{name}' has no dimensions"
-            )));
-        }
-        let width = info.dims[0];
-        let n_rows = info.dims.get(1).copied().unwrap_or(1);
-        let capacity = width
-            .checked_mul(n_rows)
-            .ok_or_else(|| HybridError::ModelLoad {
-                path: path.to_owned(),
-                reason: format!("tensor '{name}' element count overflow ({width}x{n_rows})"),
-            })?;
-        let mut out = Vec::with_capacity(capacity);
-        for row in 0..n_rows {
-            let row_bytes = self.row_bytes(&info, row, path, name)?;
-            let dequantized = dequantize_row_iq3_m(row_bytes, width)?;
-            out.extend_from_slice(&dequantized);
-        }
-        Ok(out)
+        let bytes = self.packed_bytes(info, 0, info.dims[1], path, name)?;
+        decode_packed(info.ggml_type, bytes, &info.dims)
     }
 }
 

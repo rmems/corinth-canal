@@ -45,28 +45,13 @@ for the full end-to-end loop.
 
 ## Implementation highlights
 
-### Custom GGUF-backed routing bridge
+### Checkpoint routing
 
-The model-loading interface is custom to this repository.
-
-`Router`:
-
-- parses GGUF checkpoints in-repo
-- resolves a supported model family from checkpoint metadata
-- extracts routing tensors and token embeddings
-- selects a GPU synapse source from one of:
-  - real `F16`
-  - dequantized `Q8_0`
-  - dequantized `Q5_K`
-  - dequantized `Q6_K`
-  - dequantized `IQ3_M`
-  - dequantized `INT4` (safetensors backend)
-  - `routing-f32` (GGUF fallback when no preferred tensor matched)
-  - `synthetic-fallback`
-
-  These eight strings are what land in `synapse_source()` and the diagnostics
-  JSON. `src/lib.rs` documents the priority order; treat it as the source of
-  truth rather than duplicating the list again.
+`Router` loads GGUF or Safetensors checkpoints. It uses `engram-parser`
+for packed weights, `cortex-hybrid` for gate multiplication and `hybrid-fusion`
+for expert selection. Corinth owns the experiment state and GPU synapse policy.
+See [model loading](docs/ARCHITECTURE.md#model-loading-and-routing-bridge)
+and [synapse source priority](src/lib.rs).
 
 Supported families in code:
 
@@ -177,6 +162,8 @@ GPU adaptation state is exported into that column.
 ## Quick start
 
 ### Check the repo
+
+Use Rust 1.99 or newer to build `hybrid-fusion` 0.4.
 
 ```bash
 just setup

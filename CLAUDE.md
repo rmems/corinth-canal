@@ -84,10 +84,10 @@ Module boundaries worth knowing before editing:
 | `src/model/temporal.rs` | `prepare_gpu_temporal` / `tick_gpu_temporal` / `forward_gpu_temporal` |
 | `src/model/telemetry_io.rs` | the one CSV writer for GPU routing telemetry |
 | `src/moe/mod.rs` | `Router` host + routing-mode dispatch; `moe` and `moe::safetensors` are public, plus `RoutingMode`, `ggml_type_label`, and `synapse_dequant_path_supported` re-exports; internal helpers live in private `gguf/`, `adapter.rs`, and `routing.rs` |
-| `src/moe/gguf/` | GGUF parse, mmap, dequant, CUDA host-register (split out of `checkpoint.rs`) |
-| `src/moe/checkpoint.rs` | thin compatibility façade re-exporting `gguf/` |
+| `src/moe/gguf/` | GGUF metadata, mmap, engram-parser packed decoding and CUDA host registration |
 | `src/moe/adapter.rs` | model-family resolution + synapse/routing tensor selection |
-| `src/moe/safetensors.rs` + `safetensors/` | header inspection + manifest generation, plus `MappedSafetensorsCheckpoint` token-embedding extraction and `safetensors_gate_scores` runtime routing |
+| `src/moe/safetensors/` | header inspection, manifests, mapped tensor loading and token extraction |
+| `src/moe/routing.rs` | gate binding and cortex-hybrid multiplication, synthetic scoring via hybrid-fusion, normalization and resampling |
 | `src/experiment/schema.rs` | `RunMatrix` / `ExperimentManifest` / `ExperimentSummary` — the TOML matrix + `run_manifest.json` schemas the `validate_*` examples check |
 | `src/types.rs` | `TelemetrySnapshot`, `ModelFamily`, `RoutingMode`, `ProjectionMode`, `CloudModelSpec`, `EMBEDDING_DIM` |
 | `src/metric.rs` | tiny shared helper (MSE); `metric` is `pub(crate)` |

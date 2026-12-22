@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Model-family adapter resolution for the GGUF and Safetensors router host.
 
-use super::checkpoint::{GgufMetadata, GgufTensorInfo, MappedGgufCheckpoint};
+use super::gguf::{GgufMetadata, GgufTensorInfo, MappedGgufCheckpoint};
 use super::safetensors::{MappedSafetensorsCheckpoint, SafetensorsMetadata};
 use super::{
     GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ3_M_BLOCK, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
@@ -34,13 +34,6 @@ pub(super) struct ModelAdapter {
     pub(super) token_embedding_tensor: String,
     pub(super) routing_tensor: String,
     pub(super) preferred_gpu_synapse_tensor: Option<String>,
-    pub(super) real_gpu_synapse_tensor: Option<String>,
-    pub(super) dequant_q8_0_synapse_tensor: Option<String>,
-    pub(super) dequant_q5_k_synapse_tensor: Option<String>,
-    pub(super) dequant_q6_k_synapse_tensor: Option<String>,
-    pub(super) dequant_iq3_m_synapse_tensor: Option<String>,
-    pub(super) routing_f32_synapse_tensor: Option<String>,
-    pub(super) dequant_int4_synapse_tensor: Option<String>,
     pub(super) synapse_source: SynapseSource,
     pub(super) quantization: String,
 }
@@ -65,19 +58,17 @@ impl ModelAdapter {
         }
     }
 
-    /// Tensor name selected for the active synapse source (reads every dequant
-    /// field arm so none are dead storage).
     pub(super) fn active_synapse_tensor_name(&self) -> Option<&str> {
         match self.synapse_source {
-            SynapseSource::Real => self.real_gpu_synapse_tensor.as_deref(),
-            SynapseSource::DequantizedQ8_0 => self.dequant_q8_0_synapse_tensor.as_deref(),
-            SynapseSource::DequantizedQ5K => self.dequant_q5_k_synapse_tensor.as_deref(),
-            SynapseSource::DequantizedQ6K => self.dequant_q6_k_synapse_tensor.as_deref(),
-            SynapseSource::DequantizedIQ3M => self.dequant_iq3_m_synapse_tensor.as_deref(),
-            SynapseSource::RoutingF32 => self.routing_f32_synapse_tensor.as_deref(),
-            SynapseSource::DequantizedInt4 => self.dequant_int4_synapse_tensor.as_deref(),
-            SynapseSource::SyntheticFallback => self.preferred_gpu_synapse_tensor.as_deref(),
+            SynapseSource::RoutingF32 => Some(&self.routing_tensor),
+            SynapseSource::SyntheticFallback => None,
+            _ => self.preferred_gpu_synapse_tensor.as_deref(),
         }
+    }
+
+    pub(super) fn tensor_for(&self, source: SynapseSource) -> Option<&str> {
+        self.active_synapse_tensor_name()
+            .filter(|_| self.synapse_source == source)
     }
 }
 
@@ -98,23 +89,16 @@ fn resolve_token_embedding_tensor(
     hidden_size: usize,
     path: &str,
 ) -> Result<String> {
-    if checkpoint.has_tensor("token_embd.weight") {
-        let info = checkpoint.tensor_info("token_embd.weight", path)?;
+    for name in ["token_embd.weight", "tok_embeddings.weight"] {
+        if !checkpoint.has_tensor(name) {
+            continue;
+        }
+        let info = checkpoint.tensor_info(name, path)?;
         if is_token_embedding_supported(info, hidden_size) {
-            return Ok("token_embd.weight".to_owned());
+            return Ok(name.to_owned());
         }
         return Err(HybridError::UnsupportedFormat(format!(
-            "token embedding tensor 'token_embd.weight' in '{path}' has unsupported shape/type: ggml_type={} dims={:?} (expected [hidden_size={hidden_size}, vocab_size>0])",
-            info.ggml_type, info.dims
-        )));
-    }
-    if checkpoint.has_tensor("tok_embeddings.weight") {
-        let info = checkpoint.tensor_info("tok_embeddings.weight", path)?;
-        if is_token_embedding_supported(info, hidden_size) {
-            return Ok("tok_embeddings.weight".to_owned());
-        }
-        return Err(HybridError::UnsupportedFormat(format!(
-            "token embedding tensor 'tok_embeddings.weight' in '{path}' has unsupported shape/type: ggml_type={} dims={:?} (expected [hidden_size={hidden_size}, vocab_size>0])",
+            "token embedding tensor '{name}' in '{path}' has unsupported shape/type: ggml_type={} dims={:?} (expected [hidden_size={hidden_size}, vocab_size>0])",
             info.ggml_type, info.dims
         )));
     }
@@ -126,7 +110,7 @@ fn resolve_token_embedding_tensor(
 
 /// Resolve the GGUF gate tensor name and reject shapes the runtime cannot index.
 ///
-/// Gate scoring (`routing_weight_index`) requires one dimension to equal
+/// Gate binding (`routing::bind_gate`) requires one dimension to equal
 /// `hidden_size` (metadata `embedding_length`, matching the resampled embedding
 /// length in `Router::compute_gate_scores`) and the other to be ≥ `num_experts`.
 /// Do **not** relax this to `min(d0, d1) >= num_experts`: that previously
@@ -153,7 +137,7 @@ fn resolve_routing_tensor(
         )));
     }
     let (d0, d1) = (routing_info.dims[0], routing_info.dims[1]);
-    // Same orientation contract as `routing_weight_index` (routing.rs).
+    // The gate accepts both orientations, preferring the leading hidden dimension.
     let has_hidden_size_dim = d0 == hidden_size || d1 == hidden_size;
     if !has_hidden_size_dim {
         return Err(HybridError::UnsupportedFormat(format!(
@@ -231,13 +215,11 @@ pub(super) fn resolve_adapter(
     let preferred_gpu_synapse_tensor = checkpoint
         .has_tensor("blk.0.attn_q.weight")
         .then(|| "blk.0.attn_q.weight".to_owned());
-    let selection = select_gguf_synapse(
-        preferred_gpu_synapse_tensor.as_deref(),
-        &routing_tensor,
-        checkpoint,
-        topology.hidden_size,
-        path,
-    );
+    let synapse_source = preferred_gpu_synapse_tensor
+        .as_deref()
+        .and_then(|name| checkpoint.tensor_info(name, path).ok())
+        .and_then(|info| preferred_source(info, topology.hidden_size))
+        .unwrap_or(SynapseSource::RoutingF32);
 
     Ok(ModelAdapter {
         family,
@@ -249,14 +231,7 @@ pub(super) fn resolve_adapter(
         token_embedding_tensor,
         routing_tensor,
         preferred_gpu_synapse_tensor,
-        synapse_source: selection.synapse_source,
-        real_gpu_synapse_tensor: selection.real_gpu_synapse_tensor,
-        dequant_q8_0_synapse_tensor: selection.dequant_q8_0_synapse_tensor,
-        dequant_q5_k_synapse_tensor: selection.dequant_q5_k_synapse_tensor,
-        dequant_q6_k_synapse_tensor: selection.dequant_q6_k_synapse_tensor,
-        dequant_iq3_m_synapse_tensor: selection.dequant_iq3_m_synapse_tensor,
-        routing_f32_synapse_tensor: selection.routing_f32_synapse_tensor,
-        dequant_int4_synapse_tensor: None,
+        synapse_source,
         quantization: metadata.quantization().to_owned(),
     })
 }
@@ -408,107 +383,21 @@ fn resolve_safetensors_token_embedding(
     })
 }
 
-/// Priority-ordered GGUF synapse source selection.
-///
-/// First matching candidate wins; all lower-priority Option fields stay `None`.
-struct SynapseSelection {
-    synapse_source: SynapseSource,
-    real_gpu_synapse_tensor: Option<String>,
-    dequant_q8_0_synapse_tensor: Option<String>,
-    dequant_q5_k_synapse_tensor: Option<String>,
-    dequant_q6_k_synapse_tensor: Option<String>,
-    dequant_iq3_m_synapse_tensor: Option<String>,
-    routing_f32_synapse_tensor: Option<String>,
-}
-
-impl Default for SynapseSelection {
-    fn default() -> Self {
-        Self {
-            synapse_source: SynapseSource::RoutingF32,
-            real_gpu_synapse_tensor: None,
-            dequant_q8_0_synapse_tensor: None,
-            dequant_q5_k_synapse_tensor: None,
-            dequant_q6_k_synapse_tensor: None,
-            dequant_iq3_m_synapse_tensor: None,
-            routing_f32_synapse_tensor: None,
-        }
-    }
-}
-
-fn select_real_synapse(
-    name: &str,
-    info: &GgufTensorInfo,
-    hidden_size: usize,
-) -> Option<SynapseSelection> {
-    (info.ggml_type == GGML_TYPE_F16 && info.dims == [hidden_size, hidden_size]).then(|| {
-        SynapseSelection {
-            synapse_source: SynapseSource::Real,
-            real_gpu_synapse_tensor: Some(name.to_owned()),
-            ..Default::default()
-        }
-    })
-}
-
-fn select_quantized_synapse(name: &str, info: &GgufTensorInfo) -> Option<SynapseSelection> {
-    if info.dims.len() != 2 {
+fn preferred_source(info: &GgufTensorInfo, hidden_size: usize) -> Option<SynapseSource> {
+    let &[width, rows] = info.dims.as_slice() else {
         return None;
+    };
+    if info.ggml_type == GGML_TYPE_F16 && width == hidden_size && rows == hidden_size {
+        return Some(SynapseSource::Real);
     }
-    let d0 = info.dims[0];
+    // The decoder owns block alignment. Wire type 31 is not an IQ3_M block.
+    engram_parser::packed_row_size(info.ggml_type, width).ok()?;
     match info.ggml_type {
-        GGML_TYPE_Q8_0 if d0.is_multiple_of(32) => Some(SynapseSelection {
-            synapse_source: SynapseSource::DequantizedQ8_0,
-            dequant_q8_0_synapse_tensor: Some(name.to_owned()),
-            ..Default::default()
-        }),
-        GGML_TYPE_Q5_K if d0.is_multiple_of(256) => Some(SynapseSelection {
-            synapse_source: SynapseSource::DequantizedQ5K,
-            dequant_q5_k_synapse_tensor: Some(name.to_owned()),
-            ..Default::default()
-        }),
-        GGML_TYPE_Q6_K if d0.is_multiple_of(256) => Some(SynapseSelection {
-            synapse_source: SynapseSource::DequantizedQ6K,
-            dequant_q6_k_synapse_tensor: Some(name.to_owned()),
-            ..Default::default()
-        }),
-        // IQ3_M *block* dequant is only for the internal GGML_TYPE_IQ3_M_BLOCK id
-        // (synthetic fixtures). Wire type 31 is Q4_0_4_4 in the GGUF enum — never
-        // select it here (Codex). HF “IQ3_M” GGUFs are mixed-type presets.
-        GGML_TYPE_IQ3_M_BLOCK if d0.is_multiple_of(256) => Some(SynapseSelection {
-            synapse_source: SynapseSource::DequantizedIQ3M,
-            dequant_iq3_m_synapse_tensor: Some(name.to_owned()),
-            ..Default::default()
-        }),
+        GGML_TYPE_Q8_0 => Some(SynapseSource::DequantizedQ8_0),
+        GGML_TYPE_Q5_K => Some(SynapseSource::DequantizedQ5K),
+        GGML_TYPE_Q6_K => Some(SynapseSource::DequantizedQ6K),
+        GGML_TYPE_IQ3_M_BLOCK => Some(SynapseSource::DequantizedIQ3M),
         _ => None,
-    }
-}
-
-fn select_preferred_synapse(
-    name: &str,
-    info: &GgufTensorInfo,
-    hidden_size: usize,
-) -> Option<SynapseSelection> {
-    select_real_synapse(name, info, hidden_size).or_else(|| select_quantized_synapse(name, info))
-}
-
-fn select_gguf_synapse(
-    preferred: Option<&str>,
-    routing_tensor: &str,
-    checkpoint: &MappedGgufCheckpoint,
-    hidden_size: usize,
-    path: &str,
-) -> SynapseSelection {
-    if let Some(name) = preferred
-        && let Ok(info) = checkpoint.tensor_info(name, path)
-        && let Some(selection) = select_preferred_synapse(name, info, hidden_size)
-    {
-        return selection;
-    }
-
-    // RoutingF32 fallback: reached when no preferred tensor is present or none matched a dequant path.
-    SynapseSelection {
-        synapse_source: SynapseSource::RoutingF32,
-        routing_f32_synapse_tensor: Some(routing_tensor.to_owned()),
-        ..Default::default()
     }
 }
 
@@ -554,12 +443,7 @@ pub(super) fn resolve_safetensors_adapter(
     // remain synthetic fallback because the GPU synapse loader only
     // supports GGUF-registered tensors today.
     let preferred_gpu_synapse_tensor = Some(routing_tensor.clone());
-    let real_gpu_synapse_tensor = None;
-    let dequant_int4_synapse_tensor = preferred_gpu_synapse_tensor.as_ref().and_then(|name| {
-        let info = checkpoint.tensor_info(name)?;
-        matches!(info.0, "INT4" | "I4" | "U4").then(|| name.clone())
-    });
-    let synapse_source = if dequant_int4_synapse_tensor.is_some() {
+    let synapse_source = if matches!(routing_info.0, "INT4" | "I4" | "U4") {
         SynapseSource::DequantizedInt4
     } else {
         SynapseSource::SyntheticFallback
@@ -576,13 +460,6 @@ pub(super) fn resolve_safetensors_adapter(
         routing_tensor,
         preferred_gpu_synapse_tensor,
         synapse_source,
-        real_gpu_synapse_tensor,
-        dequant_q8_0_synapse_tensor: None,
-        dequant_q5_k_synapse_tensor: None,
-        dequant_q6_k_synapse_tensor: None,
-        dequant_iq3_m_synapse_tensor: None,
-        routing_f32_synapse_tensor: None,
-        dequant_int4_synapse_tensor,
         quantization: "safetensors".into(),
     })
 }
