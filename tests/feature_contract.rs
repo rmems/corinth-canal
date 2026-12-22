@@ -27,6 +27,20 @@ fn cargo_features_match_the_documented_build_contract() {
         "Myelin CUDA would force nvcc in gpu-stub builds"
     );
     assert_eq!(features["gpu-stub"][0].as_str(), Some("cuda"));
+
+    // The offline source lookup must track the same pin without bringing in
+    // Corinth's dev-dependencies on a fresh library build.
+    #[cfg(all(feature = "cuda", not(feature = "gpu-stub")))]
+    {
+        let probe: toml::Value = toml::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/myelin-sources/Cargo.toml"
+        )))
+        .expect("parse Myelin source lookup manifest");
+        let deps = probe["dependencies"].as_table().unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps["myelin-accelerator"]["version"], myelin["version"]);
+    }
 }
 
 #[test]

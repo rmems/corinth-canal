@@ -4,18 +4,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// Myelin 0.2 ships the kernels in its crate archive. Resolve the exact Cargo
-// package so vendored sources work too. Never fetch from a build script.
-fn myelin_sources() -> PathBuf {
+// Myelin ships its kernels in the crate archive. Ask Cargo for the source
+// path so source replacement (e.g. cargo vendor) still works. Running metadata
+// on Corinth would require cached dev-dependencies even for a library build.
+fn myelin_sources(out_dir: &Path) -> PathBuf {
+    let probe = out_dir.join("myelin-sources");
+    fs::create_dir_all(probe.join("src")).expect("create Myelin metadata directory");
+    fs::write(probe.join("src/lib.rs"), "").expect("create metadata target");
+    // Seed the isolated lookup with the locked versions Cargo already fetched.
+    // Only the scratch copy can change as Cargo prunes unrelated packages.
+    if Path::new("Cargo.lock").is_file() {
+        println!("cargo:rerun-if-changed=Cargo.lock");
+        fs::copy("Cargo.lock", probe.join("Cargo.lock")).expect("copy lockfile for Myelin lookup");
+    }
+    let manifest = probe.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        r#"[workspace]
+[package]
+name = "corinth-myelin-sources"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+myelin-accelerator = { version = "=0.2.0", default-features = false }
+"#,
+    )
+    .expect("write Myelin metadata manifest");
+
     let output = Command::new(env::var_os("CARGO").expect("Cargo executable"))
         .args([
             "metadata",
             "--format-version=1",
             "--offline",
-            "--locked",
             "--filter-platform",
             &env::var("TARGET").unwrap(),
         ])
+        .arg("--manifest-path")
+        .arg(manifest)
         .output()
         .expect("run cargo metadata for Myelin CUDA sources");
     assert!(
@@ -28,8 +54,8 @@ fn myelin_sources() -> PathBuf {
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["name"] == "myelin-accelerator" && p["version"] == "0.2.0")
-        .expect("myelin-accelerator 0.2.0 is required for CUDA");
+        .find(|p| p["name"] == "myelin-accelerator")
+        .expect("myelin-accelerator is required for CUDA");
     Path::new(package["manifest_path"].as_str().unwrap()).with_file_name("cu")
 }
 
@@ -112,7 +138,7 @@ fn main() {
     };
     let host_compiler = env::var_os("CUDAHOSTCXX").map(PathBuf::from);
 
-    let myelin = myelin_sources();
+    let myelin = myelin_sources(&out_dir);
     for include in ["common.cuh", "spiking_network.cu"] {
         println!("cargo:rerun-if-changed={}", myelin.join(include).display());
     }
