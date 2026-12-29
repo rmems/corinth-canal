@@ -353,7 +353,7 @@ fn test_stub_forward_uniform_weights() {
 fn test_dense_sim_uses_real_gate_weights() {
     let mut gate = vec![0.0f32; EMBEDDING_DIM * 64];
     for (expert, value) in gate.iter_mut().take(64).enumerate() {
-        *value = if expert == 0 { 8.0 } else { -8.0 };
+        *value = if expert == 0 { 5.0 } else { -5.0 };
     }
     let gate_bytes: Vec<u8> = gate.iter().flat_map(|value| value.to_le_bytes()).collect();
     let path = write_temp_file(&build_real_size_checkpoint(gate_bytes), "dense-real");
@@ -362,12 +362,39 @@ fn test_dense_sim_uses_real_gate_weights() {
         Router::load_with_mode(path.to_str().unwrap(), 8, 2, RoutingMode::DenseSim).unwrap();
     let mut embedding = vec![0.0f32; EMBEDDING_DIM];
     embedding[0] = 1.0;
+    // With the spiking path bypassed, a unit vector selects the first gate row.
+    let scores = [5., -5., -5., -5., -5., -5., -5., -5.];
+    assert_eq!(model.compute_gate_scores(&embedding).unwrap(), scores);
     let out = model.forward(&embedding).unwrap();
-    assert_eq!(out.selected_experts[0], 0);
+    assert_eq!(out.selected_experts, [0, 1]);
+    // The two selected logits are 5 and -5, with seven equal low logits.
+    let low = (-10.0_f64).exp();
+    let selected_mass = ((1.0 + low) / (1.0 + 7.0 * low)) as f32;
+    assert!((out.hidden[0] - selected_mass).abs() <= 1e-6);
+    assert!(out.hidden[1..].iter().all(|&x| x == 0.0));
     assert_eq!(model.family(), ModelFamily::Olmoe);
     assert_eq!(model.routing_tensor_name(), "blk.0.ffn_gate_inp.weight");
+    let repeat = model.forward(&embedding).unwrap();
+    assert_eq!(repeat.expert_weights, out.expert_weights);
+    assert_eq!(repeat.selected_experts, out.selected_experts);
+    assert_eq!(repeat.hidden, out.hidden);
+    drop(model);
 
-    let _ = std::fs::remove_file(path);
+    // The same readout feeds the stateful router. Reset clears its history.
+    let mut router =
+        Router::load_with_mode(path.to_str().unwrap(), 8, 2, RoutingMode::SpikingSim).unwrap();
+    let first = router.forward(&embedding).unwrap();
+    let second = router.forward(&embedding).unwrap();
+    assert_ne!(second.expert_weights, first.expert_weights);
+    assert_ne!(second.hidden, first.hidden);
+    assert_eq!(router.compute_gate_scores(&embedding).unwrap(), scores);
+    router.reset_state();
+    let replay = router.forward(&embedding).unwrap();
+    assert_eq!(replay.expert_weights, first.expert_weights);
+    assert_eq!(replay.selected_experts, first.selected_experts);
+    assert_eq!(replay.hidden, first.hidden);
+    drop(router);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
