@@ -97,10 +97,12 @@ class BackendDetectionTests(unittest.TestCase):
         self.assertEqual(
             detect_backend({"path": "tiny.gguf", "source_format": "GGUF"}), "llama.cpp"
         )
-        self.assertEqual(detect_backend({"path": "org/model", "source_format": "BF16"}), "vllm")
+        for fmt in ("BF16", "bnb-4bit", "bnb_4bit", "safetensors"):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(detect_backend({"source_format": fmt}), "vllm")
 
     def test_detects_suffixes_on_path_aliases(self) -> None:
-        self.assertEqual(detect_backend({"model_path": "tiny.gguf"}), "llama.cpp")
+        self.assertEqual(detect_backend({"model_path": "tiny.GGUF"}), "llama.cpp")
         self.assertEqual(detect_backend({"artifact_path": "model.safetensors"}), "vllm")
         self.assertEqual(detect_backend({"model_id_or_path": "weights.gguf"}), "llama.cpp")
         self.assertEqual(detect_backend({"model_id_or_local_path": "shard.safetensors"}), "vllm")
@@ -399,6 +401,7 @@ class DetectBackendProducerShapesTest(unittest.TestCase):
             ({"loader_hint": "hf", "source_format": "safetensors"}, "huggingface"),
             ({"loader_hint": "transformers", "checkpoint_format": "safetensors"}, "huggingface"),
             ({"source_format": "hf", "checkpoint_format": "safetensors"}, "huggingface"),
+            ({"loader_hint": "huggingface", "format": "bnb-4bit"}, "huggingface"),
             ({"loader_hint": "vllm", "format": "gguf"}, "vllm"),
         ]
         for fields, backend in cases:
@@ -662,15 +665,14 @@ def _recognized_hint_value(value: Any) -> bool:
     and artifact formats via _backend_from_artifact, which accepts the exact
     table values plus the ``safetensors`` prefix rule, so variants like
     ``safetensors-fp16`` count. The ``.gguf``/``.safetensors`` suffix checks
-    in _backend_from_artifact apply only to the model path, which is passed
-    as "" here, so a hint value such as ``weights.gguf`` is not recognised.
+    apply only to a model path, so a hint like ``weights.gguf`` is not recognised.
     """
     normalized = _normalized_value(value)
     if normalized == "custom_artifact" or normalized in _KNOWN_UNSUPPORTED_RUNTIMES:
         return True
     if normalized not in _FORMAT_NAMES_IN_RUNTIME_TABLE and _backend_from_runtime(normalized):
         return True
-    return _backend_from_artifact(normalized, "") is not None
+    return _backend_from_artifact(normalized) is not None
 
 
 class ModelAdapterConfigDetectionTest(unittest.TestCase):

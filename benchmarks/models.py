@@ -56,12 +56,11 @@ def _model_path(manifest: Mapping[str, Any] | object) -> str:
     )
 
 
-def _has_model_path(manifest: Mapping[str, Any] | object) -> bool:
+def _optional_model_path(manifest: Mapping[str, Any] | object) -> str | None:
     try:
-        _model_path(manifest)
+        return _model_path(manifest)
     except ValueError:
-        return False
-    return True
+        return None
 
 
 def _require_integral_tokens(value: Any) -> int:
@@ -260,7 +259,7 @@ class MockModelAdapter(ModelAdapter):
     backend = "mock"
 
     def __init__(self, manifest: Mapping[str, Any] | object | None = None, **options: Any) -> None:
-        if manifest is None or not _has_model_path(manifest):
+        if manifest is None or _optional_model_path(manifest) is None:
             base = dict(manifest) if isinstance(manifest, Mapping) else {}
             base.setdefault("path", "mock")
             manifest = base
@@ -413,18 +412,11 @@ def _hf_trust_remote_code(options: Mapping[str, Any]) -> bool:
 
 
 def _hf_from_pretrained_kwargs(options: Mapping[str, Any]) -> dict[str, Any]:
-    model_options = {
-        key: value
-        for key, value in options.items()
-        if key not in {"trust_remote_code", "executable"}
-    }
     allowed = {"torch_dtype", "device_map", "low_cpu_mem_usage", "attn_implementation"}
-    filtered = {key: value for key, value in model_options.items() if key in allowed}
-    if len(filtered) != len(model_options):
-        warnings.warn(
-            f"Ignoring unsupported HF options: {set(model_options) - set(filtered)}",
-            stacklevel=3,
-        )
+    filtered = {key: value for key, value in options.items() if key in allowed}
+    ignored = set(options) - allowed - {"trust_remote_code", "executable"}
+    if ignored:
+        warnings.warn(f"Ignoring unsupported HF options: {ignored}", stacklevel=3)
     return filtered
 
 
@@ -503,14 +495,10 @@ _GGUF_FORMATS = {
     "q3_k_m",
 }
 _HF_FORMATS = {
-    "safetensors",
-    "hf",
-    "huggingface",
     "bf16",
     "fp16",
     "fp8",
     "int8",
-    "bnb-4bit",
     "bnb_4bit",
     "gptq",
     "awq",
@@ -535,21 +523,11 @@ def _backend_from_runtime(runtime: str) -> str | None:
     return _EXPLICIT_RUNTIMES.get(runtime)
 
 
-def _resolved_model_path_lower(manifest: Mapping[str, Any] | object) -> str:
-    try:
-        return _model_path(manifest).lower()
-    except ValueError:
-        return ""
-
-
-def _backend_from_artifact(source: str, model_path_str: str) -> str | None:
-    if source in _GGUF_FORMATS or model_path_str.endswith(".gguf"):
+def _backend_from_artifact(source: str, model_path_str: str | None = None) -> str | None:
+    path = (model_path_str or "").lower()
+    if source in _GGUF_FORMATS or path.endswith(".gguf"):
         return "llama.cpp"
-    if (
-        source in _HF_FORMATS
-        or source.startswith("safetensors")
-        or model_path_str.endswith(".safetensors")
-    ):
+    if source in _HF_FORMATS or source.startswith("safetensors") or path.endswith(".safetensors"):
         return "vllm"
     return None
 
@@ -615,7 +593,7 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
         if backend is None:
             raise ValueError(
                 f"unsupported {_RUNTIME_OVERRIDE_FIELD} {override!r}; expected one of "
-                f"{sorted(set(_EXPLICIT_RUNTIMES))}"
+                f"{sorted(_EXPLICIT_RUNTIMES)}"
             )
         return backend
 
@@ -627,7 +605,7 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
     runtimes: list[tuple[str, str, str]] = []
     artifacts: list[tuple[str, str, str]] = []
     deferred_error: str | None = None
-    accepted = sorted(set(_EXPLICIT_RUNTIMES))
+    accepted = sorted(_EXPLICIT_RUNTIMES)
 
     for field in _BACKEND_HINT_FIELDS:
         value = _normalized_field(manifest, field)
@@ -652,7 +630,7 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
         if runtime is not None:
             runtimes.append((field, value, runtime))
             continue
-        backend = _backend_from_artifact(value, "")
+        backend = _backend_from_artifact(value)
         if backend is not None:
             artifacts.append((field, value, backend))
 
@@ -671,7 +649,7 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
             )
         return resolved[0][2]
 
-    backend = _backend_from_artifact("", _resolved_model_path_lower(manifest))
+    backend = _backend_from_artifact("", _optional_model_path(manifest))
     if backend is not None:
         return backend
 

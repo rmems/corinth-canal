@@ -36,26 +36,13 @@ pub(super) fn smoke_manifest(
     csv_path: Option<&Path>,
     output_root: &Path,
 ) -> ExperimentManifest {
-    let mut manifest = smoke_manifest_identity(run_dir, domain, rows.len());
-    apply_smoke_paths(&mut manifest, run_dir, csv_path, output_root);
-    manifest
-}
-
-fn smoke_run_id(run_dir: &Path) -> String {
-    run_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("spikenaut_dual_saaq_smoke")
-        .to_owned()
-}
-
-fn smoke_manifest_identity(
-    run_dir: &Path,
-    domain: SpikenautDomain,
-    ticks: usize,
-) -> ExperimentManifest {
+    let ticks = rows.len();
     ExperimentManifest {
-        run_id: smoke_run_id(run_dir),
+        run_id: run_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("spikenaut_dual_saaq_smoke")
+            .to_owned(),
         run_tag: Some(format!("spikenaut_{}", domain.as_str())),
         created_at: format_system_time_rfc3339_utc(std::time::SystemTime::now()),
         repo: "corinth-canal".to_owned(),
@@ -80,7 +67,7 @@ fn smoke_manifest_identity(
             CPU_SMOKE_SNN_STEPS_PER_TICK,
         )),
         telemetry_source: format!("csv_{}", domain.source_slug()),
-        telemetry_csv_path: None,
+        telemetry_csv_path: csv_path.map(|p| p.to_string_lossy().into_owned()),
         telemetry_row_count: Some(ticks),
         // Rows reach this manifest already mapped from JSONL; the skip counts
         // from that step are reported by the ingest CLI, not here.
@@ -88,8 +75,8 @@ fn smoke_manifest_identity(
         wraparound_enabled: false,
         wraparound_loops: 0,
         ticks_effective: ticks,
-        run_dir: String::new(),
-        output_root: String::new(),
+        run_dir: run_dir.to_string_lossy().into_owned(),
+        output_root: output_root.to_string_lossy().into_owned(),
         repeat_idx: 0,
         repeat_count: 1,
         validation_status: "completed".to_owned(),
@@ -100,17 +87,6 @@ fn smoke_manifest_identity(
         lineup_resolved_count: None,
         generated_files: smoke_generated_files(),
     }
-}
-
-fn apply_smoke_paths(
-    manifest: &mut ExperimentManifest,
-    run_dir: &Path,
-    csv_path: Option<&Path>,
-    output_root: &Path,
-) {
-    manifest.telemetry_csv_path = csv_path.map(|p| p.to_string_lossy().into_owned());
-    manifest.run_dir = run_dir.to_string_lossy().into_owned();
-    manifest.output_root = output_root.to_string_lossy().into_owned();
 }
 
 fn smoke_generated_files() -> Vec<String> {
