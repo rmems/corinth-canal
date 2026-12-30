@@ -5,8 +5,7 @@
 //! it, so the example would otherwise write the report and return `Ok(())`
 //! even when every checkpoint failed — or when nothing resolved at all.
 //! This module is the single place that folds those rows into a process-level
-//! outcome. It is self-contained (`std` only) so integration tests can
-//! `#[path]`-include it under `--no-default-features`.
+//! outcome. Cargo also runs this file as a standalone CPU test target.
 
 /// Parse a `SYNAPSE_DIAG_STRICT` value. Default `false` so exploratory probing
 /// stays non-fatal when the var is unset. Accepts the same truthy tokens as

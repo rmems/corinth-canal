@@ -15,9 +15,9 @@
 pub mod cli;
 mod cli_paths;
 mod csv;
-mod domain;
+pub mod domain;
 mod fields;
-mod ingest;
+pub mod ingest;
 mod map;
 mod smoke;
 mod smoke_artifacts;
@@ -25,17 +25,6 @@ mod timestamp;
 
 const CPU_SMOKE_SNN_STEPS_PER_TICK: usize = 8;
 
-// Re-exports are consumed by the #[path] integration test and by callers that
-// only need a subset of the facade. The ingest example uses a narrower set.
-#[allow(unused_imports)]
-pub use csv::{SPIKENAUT_CSV_HEADER, write_canonical_csv};
-#[allow(unused_imports)]
-pub use domain::{SpikenautDomain, detect_domain};
-#[allow(unused_imports)]
-pub use ingest::{IngestResult, ingest_jsonl};
-#[allow(unused_imports)]
-pub use map::map_record;
-#[allow(unused_imports)]
+pub use csv::write_canonical_csv;
+pub use ingest::ingest_jsonl;
 pub use smoke::run_dual_saaq_cpu_smoke;
-#[allow(unused_imports)]
-pub use timestamp::parse_timestamp_string;

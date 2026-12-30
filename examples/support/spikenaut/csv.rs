@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Canonical five-column replay CSV writer.
 
+use super::super::telemetry_csv::TELEMETRY_CSV_HEADER;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Must match [`super::super::telemetry_csv::TELEMETRY_CSV_HEADER`] when both
-/// modules are loaded from `examples/support/mod.rs`. Duplicated so this
-/// tree stays `#[path]`-includable as a standalone test module.
-pub const SPIKENAUT_CSV_HEADER: &str =
-    "timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w";
 
 /// Write snapshots using the canonical five-column replay header.
 pub fn write_canonical_csv(
@@ -20,7 +15,7 @@ pub fn write_canonical_csv(
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_parent_dir(path)?;
     write_csv_atomically(path, |writer| {
-        writeln!(writer, "{SPIKENAUT_CSV_HEADER}")?;
+        writeln!(writer, "{TELEMETRY_CSV_HEADER}")?;
         write_csv_rows(writer, rows)
     })?;
     Ok(())
@@ -155,7 +150,7 @@ mod tests {
     #[test]
     fn csv_header_matches_canonical_replay_contract() {
         assert_eq!(
-            SPIKENAUT_CSV_HEADER,
+            TELEMETRY_CSV_HEADER,
             "timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w"
         );
     }

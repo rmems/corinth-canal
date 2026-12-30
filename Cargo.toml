@@ -13,7 +13,7 @@ exclude = ["benchmarks/**", "pyproject.toml"]
 
 [dependencies]
 cortex-hybrid = "0.2"
-engram-parser = { version = "0.3", default-features = false }
+engram-parser = { version = "0.3", default-features = false, features = ["safetensors"] }
 hybrid-fusion = { version = "0.4", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
@@ -84,6 +84,14 @@ required-features = ["cuda"]
 name = "synapse_diagnostic"
 required-features = ["cuda"]
 
+# Run these self-contained support tests on CPU without building the CUDA examples.
+[[test]]
+name = "examples_support_observability"
+path = "examples/support/observability.rs"
+
+[[test]]
+name = "examples_support_synapse_diag"
+path = "examples/support/synapse_diag.rs"
 
 [profile.release]
 opt-level = 3

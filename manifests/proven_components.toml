@@ -58,7 +58,7 @@ last_proven_run = ""
 path            = "src/moe/safetensors/"
 status          = "reference"
 target_repo     = "rmems/engram-parser"
-owner_notes     = "Reference inspector (#116). Corinth keeps HF config and mapped loading. The inspector is independent of the upstream copy."
+owner_notes     = "Engram supplies candidate discovery and dtype sizing (#116). Corinth retains manifest serialization, index validation, error reporting, HF config and mapped loading."
 last_proven_run = ""
 
 [[component]]
@@ -72,14 +72,14 @@ last_proven_run = ""
 path            = "src/funnel.rs"
 status          = "reference"
 target_repo     = "Limen-Neural/neuromod"
-owner_notes     = "GIF layer shared between CPU and GPU callers. #157: SparseGifHiddenLayer upstreamed to neuromod 0.7.0 (neuromod#101, parity fixture neuromod#144); src/funnel_neuromod_parity.rs guards the local copy against that fixture. Local copy stays; adoption deferred to a follow-up issue. SignedSplitBankBridge and TelemetryFunnel stay here."
+owner_notes     = "Neuromod 0.8.0 matches the #157 GIF fixture with explicit topology. Retain the local layer pending the #143 memory and performance gate (comparison in #302)."
 last_proven_run = ""
 
 [[component]]
 path            = "src/telemetry.rs"
 status          = "stabilizing"
-target_repo     = "rmems-telemetry"
-owner_notes     = "Schema frozen."
+target_repo     = "Limen-Neural/axon-encoder"
+owner_notes     = "Limen-Neural/axon-encoder#112 merged at be77ea8 (#158). Version 0.6.0 lacks baseline-hold encoding. Keep the local encoder pending #143 parity and retain the physical channel schema."
 last_proven_run = ""
 
 [[component]]

@@ -13,10 +13,12 @@
 //! CPU `--no-default-features` set without compiling the Sentry/OpenSSL
 //! observability stack (the other `mod support` examples are cuda-gated).
 
-#[allow(dead_code)]
 #[path = "support/spikenaut/mod.rs"]
 mod spikenaut;
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "Only the CSV reader is needed here. Calibration uses the replay helpers."
+)]
 #[path = "support/telemetry_csv.rs"]
 mod telemetry_csv;
 
@@ -58,7 +60,9 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     maybe_run_smoke(cli, &ingested, &replay_rows)
 }
 
-fn ingest_mapped_rows(cli: &Cli) -> Result<spikenaut::IngestResult, Box<dyn std::error::Error>> {
+fn ingest_mapped_rows(
+    cli: &Cli,
+) -> Result<spikenaut::ingest::IngestResult, Box<dyn std::error::Error>> {
     let ingested = ingest_jsonl(&cli.input, cli.domain, cli.limit)?;
     if ingested.rows.is_empty() {
         return Err(std::io::Error::other(format!(
@@ -89,7 +93,7 @@ fn write_and_reload_csv(
     Ok(reloaded)
 }
 
-fn print_ingest_report(ingested: &spikenaut::IngestResult, output: &std::path::Path) {
+fn print_ingest_report(ingested: &spikenaut::ingest::IngestResult, output: &std::path::Path) {
     println!(
         "domain={} rows={} skipped_malformed={} skipped_unmapped={} csv={} header={TELEMETRY_CSV_HEADER}",
         ingested.domain.as_str(),
@@ -102,7 +106,7 @@ fn print_ingest_report(ingested: &spikenaut::IngestResult, output: &std::path::P
 
 fn maybe_run_smoke(
     cli: &Cli,
-    ingested: &spikenaut::IngestResult,
+    ingested: &spikenaut::ingest::IngestResult,
     replay_rows: &[corinth_canal::TelemetrySnapshot],
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cli.smoke {

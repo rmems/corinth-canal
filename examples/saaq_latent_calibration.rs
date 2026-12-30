@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+#[path = "support/embedding.rs"]
+mod embedding;
 mod support;
 
 use corinth_canal::{
@@ -8,6 +10,7 @@ use corinth_canal::{
     gpu::GpuAccelerator,
     model::Model,
 };
+use embedding::{input_drive_gain_from_env, prompt_embedding_for_validation};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Error, Write};
@@ -15,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use support::{
     ResolvedTelemetry, RunConfig, TelemetrySource, ValidationModelSpec,
-    default_spiking_model_config, input_drive_gain_from_env,
+    default_spiking_model_config,
     observability::{self, CommandObserver, SafeDiagnosticData},
-    prompt_embedding_for_validation, telemetry_snapshot_for_tick,
+    telemetry_csv::telemetry_snapshot_for_tick,
 };
 
 // The validation loop calls tick_gpu_temporal once and records one step of
@@ -59,13 +62,12 @@ fn emit_validation_finish(
     error: Option<&str>,
 ) {
     let category = observability::error_category(Some(status), error);
-    observer.annotate(
-        SafeDiagnosticData::default()
-            .with_model_slug(&ctx.spec.slug)
-            .with_telemetry_source(&ctx.resolved.source_label)
-            .with_validation_status(status)
-            .with_error_category(category),
-    );
+    observer.annotate(SafeDiagnosticData {
+        model_slug: Some(&ctx.spec.slug),
+        telemetry_source: Some(&ctx.resolved.source_label),
+        validation_status: Some(status),
+        error_category: Some(category),
+    });
     tracing::info!(
         event = "validation_finish",
         repo = "corinth-canal",
@@ -230,8 +232,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_main(observer: &CommandObserver) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = RunConfig::from_env();
-    observer
-        .annotate(SafeDiagnosticData::default().with_telemetry_source(&cfg.telemetry.source_label));
+    observer.annotate(SafeDiagnosticData {
+        telemetry_source: Some(&cfg.telemetry.source_label),
+        ..Default::default()
+    });
 
     // Effective tick count: when TICKS=0 and CSV replay is live, use the full
     // CSV length so SR.jl corpus runs cover exactly one loop with zero
@@ -342,11 +346,11 @@ fn run_validation(
     pending: &mut Vec<PendingIndexRow>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let validation_started = Instant::now();
-    observer.annotate(
-        SafeDiagnosticData::default()
-            .with_model_slug(&ctx.spec.slug)
-            .with_telemetry_source(&ctx.resolved.source_label),
-    );
+    observer.annotate(SafeDiagnosticData {
+        model_slug: Some(&ctx.spec.slug),
+        telemetry_source: Some(&ctx.resolved.source_label),
+        ..Default::default()
+    });
     tracing::info!(
         event = "validation_start",
         repo = "corinth-canal",
@@ -462,29 +466,7 @@ fn run_validation(
 
     let target_neurons = model.projector_mut().input_neurons();
     let (prompt_embedding, prompt_embedding_source) =
-        match prompt_embedding_for_validation(ctx.prompt_text, target_neurons) {
-            Ok(result) => result,
-            Err(error) => {
-                let error_message = error.to_string();
-                let finalizer = Finalizer {
-                    observer,
-                    ctx,
-                    config: &config,
-                    paths: &paths,
-                    prompt_embedding_source: "unavailable",
-                    saaq_rule,
-                    started: validation_started,
-                };
-                finalizer.finish(
-                    &model,
-                    &metrics,
-                    pending,
-                    "prompt_embedding_failed",
-                    Some(&error_message),
-                )?;
-                return Err(error);
-            }
-        };
+        prompt_embedding_for_validation(ctx.prompt_text, target_neurons);
 
     let finalizer = Finalizer {
         observer,
@@ -885,8 +867,7 @@ fn pending_row_from_state(
 /// they are about to be (or have just been) written by the calling
 /// `write_manifest_and_summary`. Optional paths are filtered by
 /// `Path::exists()` so failure-path manifests no longer claim files like
-/// `tick_telemetry.txt` or `latent_telemetry.csv` when those terminal
-/// statuses (`prompt_embedding_failed`, `gpu_setup_failed`) bail out
+/// `tick_telemetry.txt` or `latent_telemetry.csv` when GPU setup fails
 /// before the corresponding writers are opened.
 fn collect_generated_files(
     manifest_path: &Path,

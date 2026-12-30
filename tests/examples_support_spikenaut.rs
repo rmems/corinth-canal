@@ -13,8 +13,7 @@ mod telemetry_csv;
 use std::path::{Path, PathBuf};
 
 use spikenaut::{
-    SPIKENAUT_CSV_HEADER, SpikenautDomain, ingest_jsonl, run_dual_saaq_cpu_smoke,
-    write_canonical_csv,
+    domain::SpikenautDomain, ingest_jsonl, run_dual_saaq_cpu_smoke, write_canonical_csv,
 };
 use telemetry_csv::{TELEMETRY_CSV_HEADER, load_csv_telemetry_rows};
 
@@ -41,11 +40,6 @@ fn unique_scratch(prefix: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ))
-}
-
-#[test]
-fn ingest_header_matches_canonical_loader() {
-    assert_eq!(SPIKENAUT_CSV_HEADER, TELEMETRY_CSV_HEADER);
 }
 
 #[test]

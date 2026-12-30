@@ -72,7 +72,7 @@ fn write_bytes_atomic_with(
     // Stage 1: everything before the rename. Failure here means nothing was
     // published, so the stranded temp file is removed. A stale temp file
     // from a crashed earlier process (pid reuse) can collide on the
-    // `create_new`; pick a fresh nonce and retry rather than failing the
+    // `create_new`; advance the filename counter and retry instead of failing the
     // write, and propagate every other error.
     let temp_path = stage_fresh_temp_file(path, bytes)?;
     if let Err(error) = fs::rename(&temp_path, path) {
@@ -101,40 +101,35 @@ fn parent_dir(path: &Path) -> &Path {
 
 /// `<dir>/.<name>.tmp-<pid>-<counter>`: same directory as the destination so
 /// the final `rename` is atomic and never fails with `EXDEV`.
-fn sibling_temp_path(path: &Path) -> io::Result<std::path::PathBuf> {
-    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    sibling_temp_path_with_nonce(path, nonce)
-}
-
-fn sibling_temp_path_with_nonce(path: &Path, nonce: u64) -> io::Result<std::path::PathBuf> {
+fn sibling_temp_path(path: &Path, counter: u64) -> io::Result<std::path::PathBuf> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
         .to_string_lossy()
         .into_owned();
-    Ok(parent_dir(path).join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id())))
+    Ok(parent_dir(path).join(format!(".{file_name}.tmp-{}-{counter}", std::process::id())))
 }
 
 const MAX_TEMP_NAME_ATTEMPTS: u32 = 16;
 
-/// Stage `bytes` into a fresh sibling temp file, retrying with a new nonce
+/// Stage `bytes` into a fresh sibling temp file, retrying with a new counter
 /// only on `AlreadyExists`. Returns the staged path.
 fn stage_fresh_temp_file(path: &Path, bytes: &[u8]) -> io::Result<std::path::PathBuf> {
     let start = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    stage_fresh_temp_file_from_nonce(path, bytes, start)
+    stage_fresh_temp_file_from(path, bytes, start)
 }
 
 /// Same retry loop as `stage_fresh_temp_file`, but from a caller-chosen
-/// nonce so tests can plant a colliding name deterministically instead of
+/// counter so tests can plant a colliding name deterministically instead of
 /// racing the shared counter.
-fn stage_fresh_temp_file_from_nonce(
+fn stage_fresh_temp_file_from(
     path: &Path,
     bytes: &[u8],
-    start_nonce: u64,
+    start: u64,
 ) -> io::Result<std::path::PathBuf> {
     let mut last_error = None;
-    for nonce in start_nonce..start_nonce + MAX_TEMP_NAME_ATTEMPTS as u64 {
-        let temp_path = sibling_temp_path_with_nonce(path, nonce)?;
+    for counter in start..start + MAX_TEMP_NAME_ATTEMPTS as u64 {
+        let temp_path = sibling_temp_path(path, counter)?;
         match stage_temp_file(&temp_path, bytes) {
             Ok(()) => return Ok(temp_path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -389,18 +384,21 @@ mod tests {
     fn stale_temp_file_collision_picks_a_fresh_name() {
         let dir = temp_dir("collide");
         let path = dir.join("summary.json");
-        // Plant the name a fixed nonce produces, then stage from that nonce:
+        // Plant the name a fixed counter produces, then start at that counter:
         // deterministic — reading the shared counter races parallel tests.
-        let nonce = 4242;
-        let planted = dir.join(format!(".summary.json.tmp-{}-{nonce}", std::process::id()));
+        let counter = 4242;
+        let planted = dir.join(format!(
+            ".summary.json.tmp-{}-{counter}",
+            std::process::id()
+        ));
         fs::write(&planted, b"stale").unwrap();
-        let staged = stage_fresh_temp_file_from_nonce(&path, b"fresh", nonce).unwrap();
+        let staged = stage_fresh_temp_file_from(&path, b"fresh", counter).unwrap();
         assert_eq!(
             staged,
             dir.join(format!(
                 ".summary.json.tmp-{}-{}",
                 std::process::id(),
-                nonce + 1
+                counter + 1
             ))
         );
         assert_eq!(fs::read(&staged).unwrap(), b"fresh");
@@ -424,11 +422,11 @@ mod tests {
     #[test]
     fn temp_file_is_a_sibling_of_the_destination() {
         let path = Path::new("artifacts/run/run_manifest.json");
-        let temp = sibling_temp_path(path).unwrap();
+        let temp = sibling_temp_path(path, 0).unwrap();
         assert_eq!(temp.parent(), path.parent());
         let name = temp.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with(".run_manifest.json.tmp-"));
-        assert!(sibling_temp_path(Path::new("/")).is_err());
+        assert!(sibling_temp_path(Path::new("/"), 0).is_err());
     }
 
     #[test]

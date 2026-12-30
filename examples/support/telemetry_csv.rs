@@ -38,7 +38,6 @@ impl ResolvedTelemetry {
     /// Used by GPU examples and by the CPU `#[path]` telemetry tests.
     /// Keep this off the `cuda` feature: hosted clippy compiles
     /// `examples_support_telemetry` under `--no-default-features`.
-    #[allow(dead_code)]
     pub fn row_count(&self) -> Option<usize> {
         self.rows.as_ref().map(|rows| rows.len())
     }
@@ -89,11 +88,10 @@ fn collect_telemetry_csv_rows<'a>(
 ) -> (Vec<corinth_canal::TelemetrySnapshot>, usize) {
     let mut rows = Vec::new();
     let mut skipped = 0usize;
-    for raw_line in lines {
-        match parse_telemetry_csv_data_line(raw_line) {
-            ParseDataLine::Empty => {}
-            ParseDataLine::Ok(snap) => rows.push(snap),
-            ParseDataLine::Malformed => skipped += 1,
+    for line in lines.map(str::trim).filter(|line| !line.is_empty()) {
+        match parse_telemetry_row(line) {
+            Some(snap) => rows.push(snap),
+            None => skipped += 1,
         }
     }
     (rows, skipped)
@@ -116,43 +114,20 @@ fn validate_telemetry_csv_header(
     Ok(())
 }
 
-enum ParseDataLine {
-    Empty,
-    Ok(corinth_canal::TelemetrySnapshot),
-    Malformed,
-}
-
-fn parse_telemetry_csv_data_line(raw_line: &str) -> ParseDataLine {
-    let line = raw_line.trim();
-    if line.is_empty() {
-        return ParseDataLine::Empty;
-    }
-    let fields: Vec<&str> = line.split(',').collect();
-    if fields.len() != 5 {
-        return ParseDataLine::Malformed;
-    }
-    let Some(timestamp_ms) = fields[0].parse::<u64>().ok() else {
-        return ParseDataLine::Malformed;
-    };
-    let Some(gpu_temp_c) = parse_finite_f32(fields[1]) else {
-        return ParseDataLine::Malformed;
-    };
-    let Some(gpu_power_w) = parse_finite_f32(fields[2]) else {
-        return ParseDataLine::Malformed;
-    };
-    let Some(cpu_tctl_c) = parse_finite_f32(fields[3]) else {
-        return ParseDataLine::Malformed;
-    };
-    let Some(cpu_package_power_w) = parse_finite_f32(fields[4]) else {
-        return ParseDataLine::Malformed;
-    };
-    ParseDataLine::Ok(corinth_canal::TelemetrySnapshot {
+/// Parse exactly five fields. The loader ignores blank lines while the
+/// replay CLI counts them as skipped, so callers handle those separately.
+pub fn parse_telemetry_row(line: &str) -> Option<corinth_canal::TelemetrySnapshot> {
+    let mut fields = line.split(',');
+    let timestamp_ms = fields.next()?.parse().ok()?;
+    let mut next_reading = || fields.next().and_then(parse_finite_f32);
+    let snap = corinth_canal::TelemetrySnapshot {
         timestamp_ms,
-        gpu_temp_c,
-        gpu_power_w,
-        cpu_tctl_c,
-        cpu_package_power_w,
-    })
+        gpu_temp_c: next_reading()?,
+        gpu_power_w: next_reading()?,
+        cpu_tctl_c: next_reading()?,
+        cpu_package_power_w: next_reading()?,
+    };
+    fields.next().is_none().then_some(snap)
 }
 
 /// Resolve telemetry from an already-selected source and CSV path.
@@ -253,11 +228,7 @@ pub fn telemetry_snapshot_for_tick(
 
 fn parse_finite_f32(value: &str) -> Option<f32> {
     let parsed = value.parse::<f32>().ok()?;
-    if parsed.is_finite() {
-        Some(parsed)
-    } else {
-        None
-    }
+    parsed.is_finite().then_some(parsed)
 }
 
 pub fn synthetic_base_snapshot(tick: usize) -> corinth_canal::TelemetrySnapshot {
@@ -327,6 +298,8 @@ mod tests {
         let csv = "timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w\n\
                    1000,60.5,250.0,70.0,120.0\n\
                    malformed,row\n\
+                   1500,60.5,250.0,70.0,120.0,extra\n\
+                   1600,60.5,250.0,70.0\n\
                    2000,NaN,250.0,70.0,120.0\n\
                    3000,61.0,252.5,70.5,121.5\n";
         let path = write_temp_csv("skip_bad", csv);

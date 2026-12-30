@@ -53,14 +53,7 @@ for expert selection. Corinth owns the experiment state and GPU synapse policy.
 See [model loading](docs/ARCHITECTURE.md#model-loading-and-routing-bridge)
 and [synapse source priority](src/lib.rs).
 
-Supported families in code:
-
-The `ModelFamily` enum in `src/types.rs` is the list — 21 variants at the time
-of writing, including `Olmoe`, `Qwen3Moe`, `Gemma4`, `DeepSeek2`, `LlamaMoe`,
-`Zaya`, `Glm4`, `Moonlight16BA3B`, `Granite31A800M`, `Nemotron`, `Lfm2Moe`,
-`SlimMoe`, `GptOss`, `Step`, `MiniMax`, `Cohere`, `Grin`, `Skyworks`,
-`Trinity`, `Grok` and `NemotronLegacy` — the last being a serde-only back-compat alias (`nemotron3nano4b`) with no human-facing name of its own. Consult the enum rather than this paragraph: prose lists
-here have drifted before, and `ModelFamily::from_alias` is the authority.
+See [`ModelFamily` and `ModelFamily::from_alias`](src/types.rs) for supported model families and aliases.
 
 ### Model onboarding and cloud lineup
 

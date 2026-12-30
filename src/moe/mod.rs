@@ -22,7 +22,7 @@ use self::ggml::{
     GGML_TYPE_Q8_0,
 };
 #[cfg(test)]
-use self::ggml::{GGML_TYPE_IQ3_S, GGML_TYPE_Q4_0_4_4, GGUF_MAGIC, GGUF_VERSION};
+use self::ggml::{GGML_TYPE_IQ3_S, GGUF_MAGIC, GGUF_VERSION};
 pub use self::ggml::{ggml_type_label, synapse_dequant_path_supported};
 use self::routing::{
     bind_gate, gate_scores, normalize_l2, normalize_to_internal_embedding_dim, resample_embedding,
@@ -593,6 +593,5 @@ mod tests;
 /// Used by GPU temporal tests that need a mapped checkpoint (GH#191).
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) fn write_test_q8_0_olmoe_checkpoint(label: &str) -> std::path::PathBuf {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * std::mem::size_of::<f32>()];
-    tests::write_temp_file(&tests::build_q8_0_synapse_checkpoint(gate_payload), label)
+    tests::write_temp_file(&tests::build_q8_0_synapse_checkpoint(), label)
 }

@@ -7,7 +7,5 @@ mod dequant;
 mod map;
 mod metadata;
 
-#[cfg(test)]
-pub(super) use dequant::decode_packed;
 pub(super) use map::{MappedGgufCheckpoint, probe_and_map_checkpoint};
 pub(super) use metadata::{GgufMetadata, GgufTensorInfo};

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-use super::config::HfConfig;
-use super::discovery::{classify_tensor, discover_candidates};
+mod candidate_discovery;
+
 use super::manifest::{
-    INDEX_UNREFERENCED_SHARDS_KEY, build_manifest, merge_shard_metadata,
-    shard_metadata_namespaced_key,
+    INDEX_UNREFERENCED_SHARDS_KEY, merge_shard_metadata, shard_metadata_namespaced_key,
 };
 use super::paths::{canonical_existing_or_parent, parent_or_current};
-use super::validate::dtype_size_bytes;
 use super::*;
+use engram_parser::safetensors::dtype_size_bytes;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -62,6 +61,16 @@ fn write_payload(path: &Path, header: &str, data: &[u8]) {
     file.write_all(data).unwrap();
 }
 
+fn assert_manifest_parity(path: &Path) -> SafetensorsManifest {
+    let manifest = inspect_safetensors_checkpoint(path).unwrap();
+    let upstream = engram_parser::safetensors::inspect_safetensors_checkpoint(path).unwrap();
+    assert_eq!(
+        serde_json::to_value(&manifest).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&upstream.to_pretty_json()).unwrap()
+    );
+    manifest
+}
+
 #[test]
 fn parses_single_file_manifest_and_labels_candidates() {
     let dir = temp_dir("single");
@@ -70,29 +79,53 @@ fn parses_single_file_manifest_and_labels_candidates() {
         &path,
         r#"{
                 "__metadata__": {"format": "pt"},
-                "model.layers.0.mlp.gate.weight": {"dtype": "F32", "shape": [64, 2048], "data_offsets": [0, 524288]},
-                "model.layers.0.mlp.experts.0.w1.weight": {"dtype": "F16", "shape": [2048, 4096], "data_offsets": [524288, 17301504]}
+                "model.layers.0.mlp.gate.weight": {"dtype": "F32", "shape": [2, 512], "data_offsets": [0, 4096]},
+                "model.layers.0.mlp.experts.0.w1.weight": {"dtype": "F16", "shape": [2, 4], "data_offsets": [4096, 4112]},
+                "model.layers.1.router.weight": {"dtype": "F32", "shape": [2, 512], "data_offsets": [4112, 8208]}
             }"#,
-        17_301_504,
+        8208,
     );
 
-    let manifest = inspect_safetensors_checkpoint(&path).unwrap();
+    let manifest = assert_manifest_parity(&path);
     assert_eq!(manifest.checkpoint.input_kind, "single_file");
     assert_eq!(manifest.checkpoint.shard_count, 1);
-    assert_eq!(manifest.checkpoint.tensor_count, 2);
+    assert_eq!(manifest.checkpoint.tensor_count, 3);
     assert_eq!(manifest.checkpoint.metadata.get("format").unwrap(), "pt");
     assert_eq!(
         manifest.tensors[0].name,
         "model.layers.0.mlp.experts.0.w1.weight"
     );
     assert_eq!(manifest.tensors[0].source_shard, "model.safetensors");
-    assert_eq!(manifest.candidates.router_tensors.len(), 1);
+    // The explicit router ranks ahead of the alphabetically earlier gate.
+    let json = serde_json::to_value(&manifest).unwrap();
+    let candidates = &json["candidates"];
+    assert_eq!(
+        candidates["router_tensors"],
+        serde_json::json!([
+            "model.layers.1.router.weight",
+            "model.layers.0.mlp.gate.weight"
+        ])
+    );
+    assert_eq!(
+        candidates["router_candidates"],
+        serde_json::json!([
+            {
+                "name": "model.layers.1.router.weight", "layer_hint": 1,
+                "source_shard": "model.safetensors", "shape": [2, 512],
+                "score": 110, "reasons": ["router_name", "router_shape"]
+            },
+            {
+                "name": "model.layers.0.mlp.gate.weight", "layer_hint": 0,
+                "source_shard": "model.safetensors", "shape": [2, 512],
+                "score": 75, "reasons": ["shape_guarded_gate_weight", "router_shape"]
+            }
+        ])
+    );
     assert_eq!(manifest.candidates.expert_tensors.len(), 1);
     assert_eq!(
         manifest.candidates.detected_layout_family,
         Some("generic_moe")
     );
-    assert_eq!(manifest.candidates.router_candidates[0].layer_hint, Some(0));
     assert_eq!(manifest.candidates.expert_groups.len(), 1);
     assert_eq!(manifest.candidates.expert_groups[0].layer_hint, Some(0));
     assert_eq!(manifest.candidates.expert_groups[0].expert_indices, vec![0]);
@@ -113,6 +146,8 @@ fn reads_hugging_face_index_and_orders_deterministically() {
         r#"{"a.router.weight": {"dtype": "F32", "shape": [8, 2048], "data_offsets": [0, 65536]}}"#,
         65_536,
     );
+    let directory = assert_manifest_parity(&dir);
+    assert_eq!(directory.checkpoint.input_kind, "directory");
     fs::write(
         dir.join("model.safetensors.index.json"),
         r#"{
@@ -125,7 +160,7 @@ fn reads_hugging_face_index_and_orders_deterministically() {
     )
     .unwrap();
 
-    let manifest = inspect_safetensors_checkpoint(&dir).unwrap();
+    let manifest = assert_manifest_parity(&dir);
     assert_eq!(manifest.checkpoint.input_kind, "hf_index");
     assert_eq!(
         manifest.checkpoint.index_file.as_deref(),
@@ -211,6 +246,7 @@ fn rejects_tensor_offsets_beyond_data_section() {
     );
 
     let err = inspect_safetensors_checkpoint(&path).unwrap_err();
+    assert!(engram_parser::safetensors::inspect_safetensors_checkpoint(&path).is_err());
     assert!(
         err.to_string()
             .contains("extends beyond Safetensors data section")
@@ -377,6 +413,7 @@ fn rejects_unknown_safetensors_dtype() {
     );
 
     let err = inspect_safetensors_checkpoint(&path).unwrap_err();
+    assert!(engram_parser::safetensors::inspect_safetensors_checkpoint(&path).is_err());
     assert!(err.to_string().contains("unsupported Safetensors dtype"));
 }
 
@@ -642,382 +679,6 @@ fn accepts_current_additional_safetensors_dtypes() {
     assert_eq!(manifest.checkpoint.tensor_count, 2);
 }
 
-#[test]
-fn generic_dense_ffn_names_are_not_moe_expert_candidates() {
-    let labels = classify_tensor("model.layers.0.mlp.gate_proj.weight", &[4096, 2048]);
-    assert!(!labels.contains(&"moe_expert_candidate"));
-
-    let labels = classify_tensor("model.layers.0.block_sparse_moe.gate.weight", &[8, 2048]);
-    assert!(labels.contains(&"moe_router_candidate"));
-    assert!(!labels.contains(&"moe_expert_candidate"));
-}
-
-#[test]
-fn detects_deepseek_v3_family_block_sparse_moe_layout() {
-    let dir = temp_dir("deepseek-v3-family");
-    let path = dir.join("model.safetensors");
-    write_safetensors(
-        &path,
-        r#"{
-                "model.layers.0.block_sparse_moe.gate.weight": {"dtype": "F32", "shape": [8, 2048], "data_offsets": [0, 65536]},
-                "model.layers.0.block_sparse_moe.experts.0.w1.weight": {"dtype": "F16", "shape": [2, 2], "data_offsets": [65536, 65544]},
-                "model.layers.0.block_sparse_moe.experts.0.w2.weight": {"dtype": "F16", "shape": [2, 2], "data_offsets": [65544, 65552]},
-                "model.layers.0.block_sparse_moe.experts.0.w3.weight": {"dtype": "F16", "shape": [2, 2], "data_offsets": [65552, 65560]}
-            }"#,
-        65_560,
-    );
-
-    let manifest = inspect_safetensors_checkpoint(&path).unwrap();
-    assert_eq!(
-        manifest.candidates.detected_layout_family,
-        Some("deepseek_v3_family")
-    );
-    assert_eq!(
-        manifest.candidates.router_tensors,
-        vec!["model.layers.0.block_sparse_moe.gate.weight"]
-    );
-    assert_eq!(manifest.candidates.expert_groups.len(), 1);
-    let group = &manifest.candidates.expert_groups[0];
-    assert_eq!(group.group_key, "model.layers.0.block_sparse_moe");
-    assert_eq!(group.layer_hint, Some(0));
-    assert_eq!(group.expert_indices, vec![0]);
-    assert_eq!(group.weight_kinds, vec!["w1", "w2", "w3"]);
-    assert_eq!(group.source_shards, vec!["model.safetensors"]);
-}
-
-#[test]
-fn detects_requested_named_moe_families() {
-    for (family, router_name, expert_name) in [
-        (
-            "phimoe",
-            "phimoe.model.layers.0.moe.gate.weight",
-            "phimoe.model.layers.0.moe.experts.1.fc1.weight",
-        ),
-        (
-            "granitemoe",
-            "granitemoe.model.layers.0.moe.gate.weight",
-            "granitemoe.model.layers.0.moe.experts.1.gate_proj.weight",
-        ),
-        (
-            "afmoe",
-            "afmoe.model.layers.0.moe.gating.weight",
-            "afmoe.model.layers.0.moe.experts.1.linear_1.weight",
-        ),
-        (
-            "lfm2_moe",
-            "lfm2_moe.model.layers.0.feed_forward.gate.weight",
-            "lfm2_moe.model.layers.0.feed_forward.experts.1.ffn_up.weight",
-        ),
-    ] {
-        let router = SafetensorsTensorRecord {
-            name: router_name.to_string(),
-            dtype: "F32".into(),
-            shape: vec![16, 2048],
-            byte_size: 131_072,
-            source_shard: "router.safetensors".into(),
-            data_offsets: [0, 131_072],
-            labels: classify_tensor(router_name, &[16, 2048]),
-        };
-        let expert = SafetensorsTensorRecord {
-            name: expert_name.to_string(),
-            dtype: "F16".into(),
-            shape: vec![2, 2],
-            byte_size: 8,
-            source_shard: "experts.safetensors".into(),
-            data_offsets: [0, 8],
-            labels: classify_tensor(expert_name, &[2, 2]),
-        };
-
-        let candidates = discover_candidates(&[router, expert]);
-        assert_eq!(candidates.detected_layout_family, Some(family));
-        assert_eq!(candidates.router_tensors, vec![router_name]);
-        assert_eq!(candidates.expert_tensors, vec![expert_name]);
-        assert_eq!(candidates.expert_groups.len(), 1);
-        assert_eq!(candidates.expert_groups[0].expert_indices, vec![1]);
-    }
-}
-
-#[test]
-fn shape_guard_prevents_ambiguous_dense_gate_router_candidate() {
-    let labels = classify_tensor("model.layers.0.mlp.gate.weight", &[4096, 2048]);
-    assert!(!labels.contains(&"moe_router_candidate"));
-
-    let labels = classify_tensor("model.layers.0.mlp.gate.weight", &[8, 2048]);
-    assert!(labels.contains(&"moe_router_candidate"));
-
-    let labels = classify_tensor("model.layers.0.gating.weight", &[4096, 2048]);
-    assert!(!labels.contains(&"moe_router_candidate"));
-}
-
-#[test]
-fn discovery_does_not_double_list_experts_as_routers() {
-    let expert_name = "model.router.moe.experts.0.down_proj.weight";
-    let tensor = SafetensorsTensorRecord {
-        name: expert_name.to_string(),
-        dtype: "F16".into(),
-        shape: vec![2, 2],
-        byte_size: 8,
-        source_shard: "experts.safetensors".into(),
-        data_offsets: [0, 8],
-        labels: classify_tensor(expert_name, &[2, 2]),
-    };
-
-    let manifest = build_manifest(
-        "single_file",
-        None,
-        vec![PathBuf::from("experts.safetensors")],
-        BTreeMap::new(),
-        vec![tensor],
-    );
-    assert_eq!(manifest.candidates.router_tensors, Vec::<String>::new());
-    assert_eq!(manifest.candidates.expert_tensors, vec![expert_name]);
-    assert_eq!(manifest.tensors[0].labels, vec!["moe_expert_candidate"]);
-}
-
-#[test]
-fn named_family_requires_router_and_expert_evidence() {
-    let tensor = SafetensorsTensorRecord {
-        name: "granitemoe.adapter.weight".into(),
-        dtype: "F16".into(),
-        shape: vec![2, 2],
-        byte_size: 8,
-        source_shard: "model.safetensors".into(),
-        data_offsets: [0, 8],
-        labels: classify_tensor("granitemoe.adapter.weight", &[2, 2]),
-    };
-
-    let manifest = build_manifest(
-        "single_file",
-        None,
-        vec![PathBuf::from("model.safetensors")],
-        BTreeMap::new(),
-        vec![tensor],
-    );
-    assert_eq!(manifest.candidates.detected_layout_family, None);
-    assert!(manifest.candidates.router_tensors.is_empty());
-    assert!(manifest.candidates.expert_tensors.is_empty());
-}
-
-#[test]
-fn unknown_expert_weight_kind_is_retained() {
-    let router_name = "model.layers.0.moe.gate.weight";
-    let expert_name = "model.layers.0.moe.experts.0.adapter.weight";
-    let router = SafetensorsTensorRecord {
-        name: router_name.into(),
-        dtype: "F32".into(),
-        shape: vec![4, 2048],
-        byte_size: 32_768,
-        source_shard: "router.safetensors".into(),
-        data_offsets: [0, 32_768],
-        labels: classify_tensor(router_name, &[4, 2048]),
-    };
-    let expert = SafetensorsTensorRecord {
-        name: expert_name.into(),
-        dtype: "F16".into(),
-        shape: vec![2, 2],
-        byte_size: 8,
-        source_shard: "experts.safetensors".into(),
-        data_offsets: [0, 8],
-        labels: classify_tensor(expert_name, &[2, 2]),
-    };
-
-    let manifest = build_manifest(
-        "directory",
-        None,
-        vec![
-            PathBuf::from("router.safetensors"),
-            PathBuf::from("experts.safetensors"),
-        ],
-        BTreeMap::new(),
-        vec![router, expert],
-    );
-    assert_eq!(
-        manifest.candidates.detected_layout_family,
-        Some("generic_moe")
-    );
-    assert_eq!(manifest.candidates.expert_tensors, vec![expert_name]);
-    assert_eq!(
-        manifest.candidates.expert_groups[0].weight_kinds,
-        vec!["unknown"]
-    );
-}
-
-#[test]
-fn expert_groups_keep_parallel_layer_stacks_separate() {
-    let encoder = "encoder.layers.0.moe.experts.0.w1.weight";
-    let decoder = "decoder.layers.0.moe.experts.0.w1.weight";
-    let tensors = [encoder, decoder]
-        .into_iter()
-        .map(|name| SafetensorsTensorRecord {
-            name: name.into(),
-            dtype: "F16".into(),
-            shape: vec![2, 2],
-            byte_size: 8,
-            source_shard: "experts.safetensors".into(),
-            data_offsets: [0, 8],
-            labels: classify_tensor(name, &[2, 2]),
-        })
-        .collect::<Vec<_>>();
-
-    let manifest = build_manifest(
-        "single_file",
-        None,
-        vec![PathBuf::from("experts.safetensors")],
-        BTreeMap::new(),
-        tensors,
-    );
-    let group_keys = manifest
-        .candidates
-        .expert_groups
-        .iter()
-        .map(|group| group.group_key.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        group_keys,
-        vec!["decoder.layers.0.moe", "encoder.layers.0.moe"]
-    );
-}
-
-#[test]
-fn groups_experts_across_hugging_face_index_shards() {
-    let dir = temp_dir("hf-expert-groups");
-    let router_shard = dir.join("model-00001-of-00002.safetensors");
-    let expert_shard = dir.join("model-00002-of-00002.safetensors");
-    write_safetensors(
-        &router_shard,
-        r#"{"model.layers.2.block_sparse_moe.gate.weight": {"dtype": "F32", "shape": [8, 2048], "data_offsets": [0, 65536]}}"#,
-        65_536,
-    );
-    write_safetensors(
-        &expert_shard,
-        r#"{
-                "model.layers.2.block_sparse_moe.experts.0.w1.weight": {"dtype": "F16", "shape": [2, 2], "data_offsets": [0, 8]},
-                "model.layers.2.block_sparse_moe.experts.1.w1.weight": {"dtype": "F16", "shape": [2, 2], "data_offsets": [8, 16]}
-            }"#,
-        16,
-    );
-    fs::write(
-            dir.join("model.safetensors.index.json"),
-            r#"{
-                "weight_map": {
-                    "model.layers.2.block_sparse_moe.gate.weight": "model-00001-of-00002.safetensors",
-                    "model.layers.2.block_sparse_moe.experts.0.w1.weight": "model-00002-of-00002.safetensors",
-                    "model.layers.2.block_sparse_moe.experts.1.w1.weight": "model-00002-of-00002.safetensors"
-                }
-            }"#,
-        )
-        .unwrap();
-
-    let manifest = inspect_safetensors_checkpoint(&dir).unwrap();
-    assert_eq!(manifest.checkpoint.input_kind, "hf_index");
-    assert_eq!(manifest.candidates.expert_groups.len(), 1);
-    let group = &manifest.candidates.expert_groups[0];
-    assert_eq!(group.group_key, "model.layers.2.block_sparse_moe");
-    assert_eq!(group.expert_indices, vec![0, 1]);
-    assert_eq!(
-        group.source_shards,
-        vec!["model-00002-of-00002.safetensors"]
-    );
-    assert!(
-        manifest
-            .tensors
-            .iter()
-            .all(|tensor| tensor.source_shard.ends_with(".safetensors"))
-    );
-}
-
-#[test]
-fn hf_config_accepts_skywork_singleton_num_experts_array() {
-    // Skywork/Skywork-MoE-Base-FP8 ships num_experts as [16], not a scalar.
-    let cfg: HfConfig = serde_json::from_str(
-        r#"{
-            "architectures": ["SkyworkForCausalLM"],
-            "hidden_size": 2048,
-            "num_hidden_layers": 4,
-            "vocab_size": 32000,
-            "num_experts": [16],
-            "num_experts_per_tok": 2
-        }"#,
-    )
-    .expect("Skywork-style config should parse");
-    assert_eq!(cfg.resolved_num_experts(), 16);
-    assert_eq!(cfg.resolved_expert_used_count(), 2);
-}
-
-#[test]
-fn hf_config_accepts_scalar_num_experts() {
-    let cfg: HfConfig = serde_json::from_str(
-        r#"{
-            "architectures": ["OlmoeForCausalLM"],
-            "hidden_size": 2048,
-            "num_hidden_layers": 16,
-            "vocab_size": 100278,
-            "num_experts": 64,
-            "num_experts_per_tok": 8
-        }"#,
-    )
-    .expect("scalar num_experts should parse");
-    assert_eq!(cfg.resolved_num_experts(), 64);
-    assert_eq!(cfg.resolved_expert_used_count(), 8);
-}
-
-#[test]
-fn hf_config_rejects_multi_element_num_experts_array() {
-    let err = serde_json::from_str::<HfConfig>(
-        r#"{
-            "architectures": ["SkyworkForCausalLM"],
-            "hidden_size": 2048,
-            "num_hidden_layers": 4,
-            "vocab_size": 32000,
-            "num_experts": [8, 16]
-        }"#,
-    )
-    .expect_err("multi-element num_experts array must fail");
-    assert!(
-        err.to_string().contains("exactly one element"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
-fn hf_config_reads_gemma4_top_k_experts_from_text_config() {
-    // google/gemma-4-26B-A4B-it: MoE fields under text_config, fan-out as top_k_experts.
-    let cfg: HfConfig = serde_json::from_str(
-        r#"{
-            "architectures": ["Gemma4ForConditionalGeneration"],
-            "text_config": {
-                "hidden_size": 3840,
-                "num_hidden_layers": 30,
-                "vocab_size": 262144,
-                "num_experts": 128,
-                "top_k_experts": 8
-            }
-        }"#,
-    )
-    .expect("Gemma4 multimodal config should parse");
-    assert_eq!(cfg.resolved_num_experts(), 128);
-    assert_eq!(cfg.resolved_expert_used_count(), 8);
-    assert_eq!(cfg.resolved_hidden_size(), Some(3840));
-}
-
-#[test]
-fn hf_config_reads_step_moe_num_experts_and_top_k() {
-    // stepfun-ai/Step-3.5-Flash: moe_num_experts / moe_top_k (not num_experts*).
-    let cfg: HfConfig = serde_json::from_str(
-        r#"{
-            "architectures": ["Step3p5ForCausalLM"],
-            "hidden_size": 2560,
-            "num_hidden_layers": 45,
-            "vocab_size": 128815,
-            "moe_num_experts": 288,
-            "moe_top_k": 8
-        }"#,
-    )
-    .expect("Step-3.5-Flash config should parse");
-    assert_eq!(cfg.resolved_num_experts(), 288);
-    assert_eq!(cfg.resolved_expert_used_count(), 8);
-}
-
 #[cfg(windows)]
 #[test]
 fn windows_same_file_detects_hardlinks_via_file_id() {
@@ -1045,19 +706,127 @@ fn windows_same_file_detects_hardlinks_via_file_id() {
     assert!(!super::paths::paths_refer_to_same_file(&original, &different).unwrap());
 }
 
+fn mapped_dir(name: &str) -> TestDir {
+    let dir = temp_dir(name);
+    fs::write(dir.join("config.json"), r#"{"architectures":["TestModel"],"hidden_size":128,"num_hidden_layers":2,"vocab_size":1000}"#).unwrap();
+    dir
+}
+
+#[test]
+fn mapped_shards_respect_index_ownership_and_unindexed_last_match() {
+    let dir = mapped_dir("mapped-ownership");
+    let root = dir.to_str().unwrap();
+    write_payload(
+        &dir.join("a.safetensors"),
+        r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &1f32.to_le_bytes(),
+    );
+    write_payload(
+        &dir.join("b.safetensors"),
+        r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},
+            "y":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#,
+        &[2f32.to_le_bytes(), 3f32.to_le_bytes()].concat(),
+    );
+
+    let load = || MappedSafetensorsCheckpoint::from_directory(root).unwrap();
+    assert_eq!(load().extract_tensor_f32("x", root).unwrap(), [2.0]);
+    fs::write(
+        dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"x":"a.safetensors","y":"b.safetensors"}}"#,
+    )
+    .unwrap();
+    let mapped = load();
+    assert_eq!(mapped.extract_tensor_f32("x", root).unwrap(), [1.0]);
+    assert_eq!(mapped.extract_tensor_f32("y", root).unwrap(), [3.0]);
+}
+
+#[test]
+fn mapped_index_requires_the_declared_tensor_in_its_own_shard() {
+    let dir = mapped_dir("missing-index-entry");
+    write_safetensors(&dir.join("a.safetensors"), "{}", 0);
+    write_safetensors(
+        &dir.join("b.safetensors"),
+        r#"{"x":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#,
+        2,
+    );
+    fs::write(
+        dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"x":"a.safetensors"}}"#,
+    )
+    .unwrap();
+    let err = MappedSafetensorsCheckpoint::from_directory(dir.to_str().unwrap()).unwrap_err();
+    assert!(matches!(err, HybridError::ModelLoad {path, reason}
+        if path.ends_with("a.safetensors") && reason.contains("'x' listed in weight_map")));
+}
+
+#[test]
+fn mapped_shard_rejects_invalid_headers_before_exposing_tensor_bytes() {
+    let dir = mapped_dir("mapped-invalid");
+    let path = dir.join("model.safetensors");
+    let load_error = || {
+        MappedSafetensorsCheckpoint::from_directory(dir.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+    };
+    fs::write(&path, [0; 4]).unwrap();
+    assert!(load_error().contains("read header length"));
+    fs::write(&path, u64::MAX.to_le_bytes()).unwrap();
+    assert!(load_error().contains("exceeds limit"));
+    fs::write(&path, 42u64.to_le_bytes()).unwrap();
+    assert!(load_error().contains("header extends beyond file"));
+
+    write_safetensors(&path, "[]", 0);
+    assert!(load_error().contains("must be a JSON object"));
+
+    for (record, reason) in [
+        ("null", "metadata must be an object"),
+        ("{}", "missing dtype"),
+        (r#"{"dtype":"F16"}"#, "missing shape"),
+        (r#"{"dtype":"F16","shape":[-1]}"#, "invalid shape"),
+        (r#"{"dtype":"F16","shape":[1]}"#, "missing data_offsets"),
+        (
+            r#"{"dtype":"F16","shape":[1],"data_offsets":[0]}"#,
+            "must have length 2",
+        ),
+        (
+            r#"{"dtype":"F16","shape":[1],"data_offsets":[-1,2]}"#,
+            "invalid start offset",
+        ),
+        (
+            r#"{"dtype":"F16","shape":[1],"data_offsets":[0,-2]}"#,
+            "invalid end offset",
+        ),
+        (
+            r#"{"dtype":"F16","shape":[1],"data_offsets":[2,0]}"#,
+            "data range invalid",
+        ),
+        (
+            r#"{"dtype":"F16","shape":[1],"data_offsets":[0,3]}"#,
+            "data range invalid",
+        ),
+        (
+            r#"{"dtype":"F32","shape":[1],"data_offsets":[0,2]}"#,
+            "byte size mismatch",
+        ),
+    ] {
+        write_safetensors(&path, &format!(r#"{{"x":{record}}}"#), 2);
+        let error = load_error();
+        assert!(error.contains(reason), "{record}: {error}");
+    }
+}
+
 fn with_tensor(
     dtype: &str,
     shape: &[usize],
     data: &[u8],
     test: impl FnOnce(&MappedSafetensorsCheckpoint, &str),
 ) {
-    let dir = temp_dir(dtype);
+    let dir = mapped_dir(dtype);
     let path = dir.to_str().unwrap();
     let header = serde_json::json!({
         "token_embd.weight": {"dtype": dtype, "shape": shape, "data_offsets": [0, data.len()]}
     });
     write_payload(&dir.join("model.safetensors"), &header.to_string(), data);
-    fs::write(dir.join("config.json"), r#"{"architectures":["TestModel"],"hidden_size":128,"num_hidden_layers":2,"vocab_size":1000}"#).unwrap();
     let checkpoint = MappedSafetensorsCheckpoint::from_directory(path).unwrap();
     test(&checkpoint, path);
 }

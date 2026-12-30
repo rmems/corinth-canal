@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Three build modes exist; prefer the one that matches your task unless a maintainer explicitly asks for another profile:
 
-- **CPU-only** (`--no-default-features`): no `nvcc`, no CUDA. The `cuda` feature is *default-on*, and it gates `pub mod gpu` and `pub mod model` in `src/lib.rs`. So under `--no-default-features` there is **no `Model` type at all** — only telemetry/funnel/projector/moe/latent/experiment. The five GPU examples declare `required-features = ["cuda"]` and silently vanish from CPU builds; the four that remain runnable are `validate_matrix`, `validate_local_saaq`, `summarize_local_saaq`, and `safetensors_manifest` (each documents its argv in its module doc comment).
+- **CPU-only** (`--no-default-features`): no `nvcc`, no CUDA. The `cuda` feature is *default-on*, and it gates `pub mod gpu` and `pub mod model` in `src/lib.rs`. So under `--no-default-features` there is **no `Model` type at all** — only telemetry/funnel/projector/moe/latent/experiment. The five GPU examples declare `required-features = ["cuda"]` and silently vanish from CPU builds; the other examples, including `spikenaut_ingest`, run on CPU.
 - **CUDA** (default `cuda` feature): `build.rs` invokes `nvcc`, compiling Myelin 0.2.0 CUDA sources and `src/gpu/kernels/corinth.cu` to `sm_120` fatbins. If `nvcc` is missing, the build fails unless you also enable `gpu-stub` (see below). Hosted CUDA CI uses this mode on a CUDA runner.
 - **gpu-stub** (`--features cuda,gpu-stub`, often with `--no-default-features`): exposes the CUDA/cust API for type-checking without a working GPU backend. With this feature enabled, `build.rs` takes the stub path (empty fatbins) before `nvcc` kernel compilation, including when `nvcc` is on `PATH`; `GpuAccelerator::is_ready()` is then false even if a driver is present. This mode is neither CUDA parity nor a hardware test. It is also not a no-CUDA build: `gpu-stub` enables `cust`, and `cust_raw`'s build script calls `find_cuda_helper::include_cuda()` and panics with "Could not find a cuda installation" when no CUDA library layout is present. `cargo check --no-default-features --features gpu-stub` therefore requires that layout and does not replace the CPU-only profile. Hosted CPU CI uses `--no-default-features` instead of `gpu-stub`.
 - GGUF parsing is unconditional and has no Cargo feature gate. Do not add a parser feature merely to recreate the removed, empty `gguf` feature; the equally unused `ci` feature was also removed.
@@ -18,7 +18,8 @@ just setup                                   # scaffolding sanity check; warns i
 cargo check --all-targets --no-default-features
 cargo test --no-default-features
 cargo fmt --all -- --check
-cargo clippy --all-targets --no-default-features --locked -- -D warnings -A dead_code # CI's exact lint gate
+cargo clippy --all-targets --no-default-features --locked -- -D warnings
+cargo clippy --all-targets --features cuda --locked -- -D warnings  # CUDA host
 ```
 
 On a CUDA box with `nvcc`, `just check` / `just test` exercise the default feature set, and `cargo build --examples` becomes meaningful.
@@ -31,11 +32,12 @@ cargo test --lib --no-default-features -- --nocapture
 cargo test --no-default-features --test examples_support_lineup     # #[path] into examples/support/lineup.rs
 cargo test --no-default-features --test examples_support_telemetry  # #[path] into examples/support/telemetry_csv.rs
 cargo test --no-default-features --test examples_support_embedding  # #[path] into examples/support/embedding.rs
-cargo test --no-default-features --test examples_support_synapse_diag  # #[path] into examples/support/synapse_diag.rs
+cargo test --no-default-features --test examples_support_synapse_diag
+cargo test --no-default-features --test examples_support_observability
 cargo test --test gpu_sentry_telemetry            # default features; whole file is #[cfg(feature = "cuda")]
 ```
 
-Unit tests live in `#[cfg(test)] mod tests` inside each `src/` file (two are split out: `src/moe/tests.rs`, `src/moe/safetensors/tests.rs`). `tests/` holds integration files that reach into `examples/support/*.rs` via `#[path]`: `examples_support_lineup`, `examples_support_telemetry`, `examples_support_embedding`, `examples_support_synapse_diag`. Those extracted-file tests run under self-hosted / local `--all-targets` (and plain `cargo test --no-default-features` locally); hosted PR CI is `--lib` only, so only library unit tests such as `ModelFamily::from_alias` run on every PR.
+Hosted Rust tests run with `--lib`. Run `cargo test --all-targets --no-default-features --locked` for the CPU examples and integration harnesses under `tests/`. Only the calibration runner includes prompt embeddings, and only the diagnostic includes synapse reporting. Spikenaut ingest is independent of CUDA.
 
 Coverage mirrors CI with `cargo llvm-cov --lib --no-default-features --locked --lcov --output-path lcov.info`.
 
@@ -86,11 +88,10 @@ Module boundaries worth knowing before editing:
 | `src/moe/mod.rs` | `Router` host + routing-mode dispatch; `moe` and `moe::safetensors` are public, plus `RoutingMode`, `ggml_type_label`, and `synapse_dequant_path_supported` re-exports; internal helpers live in private `gguf/`, `adapter.rs`, and `routing.rs` |
 | `src/moe/gguf/` | GGUF metadata, mmap, engram-parser packed decoding and CUDA host registration |
 | `src/moe/adapter.rs` | model-family resolution + synapse/routing tensor selection |
-| `src/moe/safetensors/` | header inspection, manifests, mapped tensor loading and token extraction |
+| `src/moe/safetensors/` | Engram candidate discovery and dtype sizing, local manifest and mapped loading policy |
 | `src/moe/routing.rs` | gate binding and cortex-hybrid multiplication, synthetic scoring via hybrid-fusion, normalization and resampling |
 | `src/experiment/schema.rs` | `RunMatrix` / `ExperimentManifest` / `ExperimentSummary` — the TOML matrix + `run_manifest.json` schemas the `validate_*` examples check |
 | `src/types.rs` | `TelemetrySnapshot`, `ModelFamily`, `RoutingMode`, `ProjectionMode`, `CloudModelSpec`, `EMBEDDING_DIM` |
-| `src/metric.rs` | tiny shared helper (MSE); `metric` is `pub(crate)` |
 | `examples/support/config.rs` | the env-truth surface; see boundary rule below |
 
 ### Invariants that are easy to break
@@ -98,10 +99,8 @@ Module boundaries worth knowing before editing:
 - **`src/` never reads environment variables for paths.** All machine-local resolution (checkpoints, telemetry CSVs, artifact roots) lives in `examples/support/config.rs` and `examples/support/mod.rs`. Never introduce `/home/...` or env-based path discovery into `src/`. Grepping `env::var` in `src/` does hit two *non-path* readiness flags that are legitimate — `CloudModelSpec::cloud_provider_available` (`src/types.rs`) checks that declared credential vars are non-empty, and `RunMatrix::validate` (`src/experiment/schema.rs`) gates Grok-1 on `GROK1_ARTIFACT_READY=1`. Neither resolves a filesystem path.
 - **Routing telemetry CSV has a legacy fallback.** When `ModelConfig::gpu_routing_telemetry_path` is `None`, `forward_gpu_temporal` / `compute_routing_telemetry` write to a CWD-relative `snn_gpu_routing_telemetry.csv`. The SAAQ runner sets the path explicitly; new call sites should too. Also note `tick_gpu_temporal` does *not* append routing rows, so standard validation runs never produce that CSV.
 - **Synapse path is chosen from the tensor's actual `ggml_type`, not the filename.** The adapter inspects `blk.0.attn_q.weight`; a file named `...IQ4_NL.gguf` legitimately drives the `dequantized-q8_0` path. Mixed-quant checkpoints are expected. The eight `SynapseSource` variants (`src/moe/adapter.rs`) are `real`, `dequantized-q8_0`, `dequantized-q5_k`, `dequantized-q6_k`, `dequantized-iq3_m`, `dequantized-int4`, `routing-f32`, `synthetic-fallback` — those strings are what lands in `synapse_source()` and the diagnostics JSON. Non-square dequantized tensors are resampled to the neuron grid rather than rejected.
-- **`ModelFamily` has 21 variants** (`src/types.rs`), including `Moonlight16BA3B`, `Granite31A800M`, `Nemotron`/`NemotronLegacy` (serde alias `Nemotron3Nano4B`), `Lfm2Moe`, `SlimMoe`, `GptOss`, `Step`, `MiniMax`, `Cohere`, `Grin`, `Skyworks`, `Trinity`, `Grok`. Read the enum — every prose list is stale: `src/lib.rs`'s doc comment names five, `README.md` names seven.
 - **Do not change CSV schemas** (`latent_telemetry.csv`, the routing telemetry header, canonical telemetry CSV header) unless the task says so. Do not silently change what `src/lib.rs` re-exports.
-- **Sentry/OTel stay disabled when `SENTRY_DSN` / `NR_INSERT_KEY` is blank.** When credentials are unset, no client is created, no network call is made, and the run continues. Wrappers attach the safe fields (`repo`, `command`, `git_sha`, `run_id`, `model_slug`, `telemetry_source`, `validation_status`, `error_category`, `prompt_profile`, `saaq_rule`) and avoid absolute checkpoint or artifact paths. `run_id` is also set as an OTel span attribute.
-- **`configs/` contents.** Five files are tracked as of this writing — `hybrid_moe_lineup.toml`, `local_gguf_lineup.template.toml`, `local_safetensors_lineup.template.toml`, `model_adapter_configs.toml`, `saaq_cloud_lineup.toml` — but list the directory rather than trusting this sentence; it has drifted before. Docs and the `justfile` long cited `saaq15_moe_lineup.toml`, `saaq15_cloud_lineup.toml` and `safetensors_lineup.template.toml`, none of which existed; those are corrected, so check `configs/` before reintroducing a path.
+- **Sentry/OTel stay disabled when `SENTRY_DSN` / `NR_INSERT_KEY` is blank.** When credentials are unset, no client is created, no network call is made, and the run continues. Wrappers attach the safe fields (`repo`, `command`, `git_sha`, `run_id`, `model_slug`, `telemetry_source`, `validation_status`, `error_category`) and avoid absolute checkpoint or artifact paths. `run_id` is also set as an OTel span attribute.
 - **Template files are copied, not edited in place.** The two `*.template.toml` files become gitignored local names (`local_gguf_lineup.toml`, `safetensors_lineup.toml`) carrying machine paths. AGENTS.md forbids committing local absolute paths, so those copies should stay untracked — `git add -f` on one is how nine `/home/raulmc/...` paths reached the repo previously.
 - **`model_adapter_configs.toml` is reference metadata that no code loads.** `RunMatrix` deserializes `[[run]]` only, so editing its policies changes no validation behaviour.
 - **`just saaq-campaign` requires `LINEUP_CONFIG`** and checks it before phase 1. Defaulting it is wrong (set-but-unloadable is a hard error) and so is letting it fall through: autodiscovery's candidate list includes the dense `glm46v_flash_q8_0`, which `resolve_gguf_topology` rejects for missing `expert_count`, aborting the sweep. A baseline campaign also needs its model set pinned to stay comparable across phases. The recipe sets `LINEUP_STRICT=1` so a declared-but-missing checkpoint aborts rather than silently shrinking coverage.

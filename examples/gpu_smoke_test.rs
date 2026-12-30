@@ -40,19 +40,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run(observer: &CommandObserver) -> Result<(), Box<dyn std::error::Error>> {
     let run_cfg = RunConfig::from_env();
     let smoke_ticks = gpu_smoke_ticks();
-    let mut safe = SafeDiagnosticData::default();
-    if let Some(model_slug) = observability::checkpoint_slug(&run_cfg.checkpoint_path) {
-        safe = safe.with_model_slug(&model_slug);
-        observer.annotate(safe);
-    } else {
-        observer.annotate(safe);
-    }
+    observer.annotate(SafeDiagnosticData {
+        model_slug: run_cfg.checkpoint_slug.as_deref(),
+        ..Default::default()
+    });
     if run_cfg.checkpoint_path.trim().is_empty() {
         return Err(Error::other("CHECKPOINT_PATH must point to a GGUF checkpoint").into());
     }
-    let model_path = run_cfg.checkpoint_path.clone();
-    let model_label = observability::checkpoint_slug(&model_path)
-        .unwrap_or_else(|| "configured_checkpoint".to_owned());
+    let model_path = run_cfg.checkpoint_path;
+    let model_label = run_cfg
+        .checkpoint_slug
+        .as_deref()
+        .unwrap_or("configured_checkpoint");
 
     let mut accelerator = GpuAccelerator::new();
     let mut model = Model::new(default_spiking_model_config(model_path.clone(), 1))?;
