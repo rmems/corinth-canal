@@ -53,9 +53,7 @@
 //! reachable for the Safetensors backend, which additionally has
 //! `dequantized-int4`.
 //!
-//! Model families are enumerated by the `ModelFamily` enum in `types.rs`
-//! (21 variants as of this writing) — consult the enum rather than any prose
-//! list.
+//! See [`ModelFamily`] and [`ModelFamily::from_alias`] for supported families and aliases.
 //!
 //! ## Quick start
 //!

@@ -22,7 +22,7 @@ use self::ggml::{
     GGML_TYPE_Q8_0,
 };
 #[cfg(test)]
-use self::ggml::{GGML_TYPE_IQ3_S, GGML_TYPE_Q4_0_4_4, GGUF_MAGIC, GGUF_VERSION};
+use self::ggml::{GGML_TYPE_IQ3_S, GGUF_MAGIC, GGUF_VERSION};
 pub use self::ggml::{ggml_type_label, synapse_dequant_path_supported};
 use self::routing::{
     bind_gate, gate_scores, normalize_l2, normalize_to_internal_embedding_dim, resample_embedding,
