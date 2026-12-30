@@ -59,10 +59,11 @@ the component is **frozen**.
 
 ## Checkpoint extraction boundaries
 
-- **Safetensors inspection (#116)** remains a one-way copy. Corinth owns
-  its reference inspector, HF config and mapped loader. `cortex-hybrid`
-  enables the `engram-parser/safetensors` feature transitively. The router
-  still uses the local inspector.
+- **Safetensors inspection (#116)** uses `engram-parser/safetensors` directly
+  for tensor classification, candidate ranking, expert grouping and dtype
+  widths. `cortex-hybrid` already enables this feature, including its
+  `safetensors` dependency. Corinth retains manifest serialization, index
+  validation, error reporting, Hugging Face configuration and mapped loading.
 - **GGUF (#115, #232)** uses `engram-parser` directly for GGML types,
   half conversion and packed decoding. Metadata parsing, copy-on-write
   mapping and CUDA host registration stay in Corinth pending compatibility
