@@ -84,6 +84,14 @@ required-features = ["cuda"]
 name = "synapse_diagnostic"
 required-features = ["cuda"]
 
+# Run these self-contained support tests on CPU without building the CUDA examples.
+[[test]]
+name = "examples_support_observability"
+path = "examples/support/observability.rs"
+
+[[test]]
+name = "examples_support_synapse_diag"
+path = "examples/support/synapse_diag.rs"
 
 [profile.release]
 opt-level = 3

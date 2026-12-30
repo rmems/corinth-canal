@@ -32,7 +32,8 @@ cargo test --lib --no-default-features -- --nocapture
 cargo test --no-default-features --test examples_support_lineup     # #[path] into examples/support/lineup.rs
 cargo test --no-default-features --test examples_support_telemetry  # #[path] into examples/support/telemetry_csv.rs
 cargo test --no-default-features --test examples_support_embedding  # #[path] into examples/support/embedding.rs
-cargo test --no-default-features --test examples_support_synapse_diag  # #[path] into examples/support/synapse_diag.rs
+cargo test --no-default-features --test examples_support_synapse_diag
+cargo test --no-default-features --test examples_support_observability
 cargo test --test gpu_sentry_telemetry            # default features; whole file is #[cfg(feature = "cuda")]
 ```
 

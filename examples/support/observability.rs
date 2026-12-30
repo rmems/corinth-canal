@@ -748,7 +748,7 @@ mod tests {
     ///
     /// This file is `#[path]`-included from several targets, so its module
     /// path differs per target (`support::observability::tests` inside an
-    /// example, `observability::tests` inside tests/). A hardcoded filter
+    /// example, `tests` in the standalone Cargo target). A hardcoded filter
     /// matched nothing outside the example targets, and the probe then
     /// produced no output at all — surfacing as "missing probe result"
     /// rather than as a wrong path. `module_path!()` minus the crate segment
