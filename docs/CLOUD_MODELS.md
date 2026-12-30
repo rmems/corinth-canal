@@ -8,7 +8,7 @@ credentials, and infrastructure.
 ## Configuration
 
 The shipped inventory lives in [configs/saaq_cloud_lineup.toml](../configs/saaq_cloud_lineup.toml).
-[Rollout batches](model_lineup.md#batch-c--cloud-model-metadata-stubs) record the
+[Rollout batches](model_lineup.md) record the
 original onboarding plan. The shipped entries specify weight formats and omit
 `required_env_vars`, so none of them exercise the provider-availability guard.
 

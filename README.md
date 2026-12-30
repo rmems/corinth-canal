@@ -64,25 +64,12 @@ here have drifted before, and `ModelFamily::from_alias` is the authority.
 
 ### Model onboarding and cloud lineup
 
-- `configs/local_gguf_lineup.template.toml` — GGUF lineup template; copy to the
-  gitignored `configs/local_gguf_lineup.toml` and fill in your own paths
-- `configs/hybrid_moe_lineup.toml` — hybrid-MoE safetensors lineup. Reference
-  data: its paths are repo-relative under `.models/`, which no checkout
-  provides, so pointing `SAFETENSORS_LINEUP_CONFIG` at it as-is resolves no
-  models. Copy it and substitute real paths
-- `configs/saaq_cloud_lineup.toml` — cloud model metadata stubs (execution
-  delegated to Dioscuri-Cloud). An **unguarded** inventory: none of its entries
-  declare `required_env_vars`, so `cloud_execution_guard` has nothing to check
-  and succeeds for all of them. See `docs/CLOUD_MODELS.md`
-- `configs/local_safetensors_lineup.template.toml` — shareable safetensors lineup
-  template for manifest inspection (header-only, no tensor payload reads); copy
-  it to the gitignored `configs/safetensors_lineup.toml`
-- `configs/model_adapter_configs.toml` — static per-family adapter policy
-  metadata. Reference material only: no code loads this file. `RunMatrix`
-  deserializes `[[run]]` entries and nothing else, so editing these policies
-  does not change validation behaviour
-- `docs/CLOUD_MODELS.md` — cloud model delegation model and provider reference
-- `docs/model_lineup.md` — rollout batch structure and required metadata
+The [lineup guide](docs/model_lineup.md) links the local templates, cloud inventory,
+and onboarding checklist. Copy a local template and set the paths to your checkpoints.
+The [hybrid MoE example](configs/hybrid_moe_lineup.toml) also needs local paths.
+
+The Python benchmark tests read the [adapter catalog](configs/model_adapter_configs.toml)
+to check backend selection. The Rust matrix validator reads a separate run plan.
 
 ### Projection modes
 
@@ -137,27 +124,8 @@ compatibility columns.
 
 ## Validation outputs
 
-The validation runner writes per-run artifacts including:
-
-- `tick_telemetry.txt`
-- `latent_telemetry.csv`
-- `run_manifest.json`
-- `summary.json`
-
-`snn_gpu_routing_telemetry.csv` is conditional: it is produced only by GPU
-routing paths that append telemetry rows (for example
-`Model::forward_gpu_temporal`). The normal `saaq_latent_calibration` loop uses
-`Model::tick_gpu_temporal`, so this CSV is not created in standard validation
-runs.
-
-When emitted, the GPU routing telemetry CSV schema is:
-
-```text
-token_idx,best_score,best_walker,spike_count,mean_adaptation,active_fraction
-```
-
-`mean_adaptation` is reserved in the schema; writers currently emit `0.0` until
-GPU adaptation state is exported into that column.
+See [validation outputs](docs/RUN_PROFILES.md#validation-outputs) for the per-run
+files, latent trajectories, and the GPU routing paths that emit a separate CSV.
 
 ## Quick start
 
