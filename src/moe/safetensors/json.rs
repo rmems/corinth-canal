@@ -6,7 +6,7 @@ use crate::error::Result;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 struct NoDuplicateValue(Value);
@@ -107,14 +107,6 @@ impl<'de> Visitor<'de> for NoDuplicateValueVisitor {
         Ok(NoDuplicateValue(Value::String(value.to_string())))
     }
 
-    fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
-        Ok(NoDuplicateValue(Value::String(value)))
-    }
-
-    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-        Ok(NoDuplicateValue(Value::Null))
-    }
-
     fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
         Ok(NoDuplicateValue(Value::Null))
     }
@@ -134,10 +126,9 @@ impl<'de> Visitor<'de> for NoDuplicateValueVisitor {
     where
         A: MapAccess<'de>,
     {
-        let mut seen = BTreeSet::new();
         let mut object = Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !seen.insert(key.clone()) {
+            if object.contains_key(&key) {
                 return Err(de::Error::custom(format!("duplicate JSON key '{key}'")));
             }
             let value = map.next_value::<NoDuplicateValue>()?;
