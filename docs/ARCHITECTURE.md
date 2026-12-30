@@ -214,28 +214,10 @@ Operators select a mode via `PROJECTION_MODE` (same env surface as
 
 ## Validation entrypoint and artifacts
 
-The primary research/validation loop is `examples/saaq_latent_calibration.rs`.
-For each run it writes artifacts including:
-
-- `tick_telemetry.txt`
-- `latent_telemetry.csv`
-- `run_manifest.json`
-- `summary.json`
-
-`snn_gpu_routing_telemetry.csv` is conditional: it is produced only by GPU
-routing paths that append telemetry rows. The normal
-`examples/saaq_latent_calibration.rs` loop uses `Model::tick_gpu_temporal`, so
-this CSV is not created in standard validation runs.
-
-When emitted, the GPU routing telemetry CSV schema is:
-
-```text
-token_idx,best_score,best_walker,spike_count,mean_adaptation,active_fraction
-```
-
-The latent telemetry CSV includes both SAAQ trajectories via
-`SnnDualLatentCalibrator`; one rule is selected as the primary/legacy
-compatibility projection while the legacy and v1.5 columns are both emitted.
+`examples/saaq_latent_calibration.rs` uses `SnnDualLatentCalibrator` to emit
+both SAAQ trajectories. The selected rule supplies the primary compatibility
+columns. See [validation outputs](RUN_PROFILES.md#validation-outputs) for the
+artifact list and routing telemetry schema.
 
 ## Hidden control flow
 
