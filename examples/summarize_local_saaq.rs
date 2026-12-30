@@ -8,6 +8,7 @@
 //! `<runs-dir>` and emits a markdown summary table to stdout.
 
 use corinth_canal::{ExperimentManifest, experiment::artifact_io};
+use std::env;
 use std::fs;
 use std::path::Path;
 
@@ -80,7 +81,7 @@ fn collect_run_summaries(runs_dir: &Path, entries: &mut Vec<RunSummary>) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = env::args().collect();
     if args.len() != 2 {
         eprintln!("Usage: summarize_local_saaq <runs-dir>");
         std::process::exit(1);
