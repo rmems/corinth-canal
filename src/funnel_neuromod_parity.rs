@@ -1,21 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Corinth-side guard for the `SparseGifHiddenLayer` upstream port (#157).
+//! Pin Corinth's sparse topology and Neuromod-backed dynamics to #157's fixture.
 //!
-//! `neuromod` 0.7.0 ships `neuromod::gif_layer::SparseGifHiddenLayer`, ported
-//! from `src/funnel.rs`. Its `layer_corinth_parity_tests.rs` replays
-//! `tests/reference/corinth_gif_parity.json`, a bit-exact fixture captured from
-//! this crate's layer at commit `8e54e234ac005dd84e4ad2bedbf9f5bceb082355`.
-//!
-//! That check only runs in neuromod, against a frozen snapshot. This test is the
-//! reverse direction: it rebuilds the fixture's deterministic input, runs it
-//! through the live local layer, and compares the full state the fixture
-//! records: the fan-in topology in edge order, every per-step spike ID, and the
-//! raw final membrane and adaptation f32 bits. A failure means the local layer
-//! no longer matches what neuromod pins, so the fixture must be regenerated
-//! before adoption.
-//!
-//! The local copy stays until adoption, which is a separate follow-up issue.
-//! No neuromod dependency is taken here.
+//! Neuromod's `tests/reference/corinth_gif_parity.json` captures Corinth's layer
+//! at `8e54e234ac005dd84e4ad2bedbf9f5bceb082355`, before the dependency swap.
 //!
 //! The expected digests were computed from the neuromod fixture, not from this
 //! crate. Each is FNV-1a 64 over little-endian `u32` words:

@@ -867,19 +867,37 @@ mod tests {
         const N: usize = 2049;
         let mut gpu = GpuAccelerator::new();
         gpu.ensure_temporal_state(N)?;
-        let mut weights = vec![0.; N * N];
-        weights[N * N - 1] = 1.;
-        gpu.load_synapse_weights_named("tail", &weights)?;
         let mut input = vec![0.; N];
         input[N - 1] = 1.;
-        gpu.upload_temporal_input_spikes(&input)?;
 
-        let winner = gpu.gif_step_weighted_tick(N)?;
-        assert_eq!(gpu.temporal_spikes_to_vec(N)?[N - 1], 1);
-        assert_eq!(winner as usize, N - 1);
-        assert!(gpu.temporal_membrane_to_vec(N)?[N - 1] > 0.);
-        gpu.reset_temporal_state()?;
-        assert_eq!(gpu.temporal_membrane_to_vec(N)?[N - 1], 0.);
+        // Starting from reset isolates the shared GIF update from CUDA's
+        // subsequent refractory ticks.
+        let params = neuromod::GifParams::default();
+        let (mut membrane, mut adaptation) = (0., 0.);
+        params.integrate(&mut membrane, &mut adaptation, 1.);
+        assert!(params.check_for_spike(&mut membrane, &mut adaptation));
+        for half in [false, true] {
+            if half {
+                let mut weights = vec![0; N * N];
+                weights[N * N - 1] = 0x3c00; // 1.0 in F16
+                gpu.load_synapse_weights_f16_registered("tail-f16", &weights)?;
+            } else {
+                let mut weights = vec![0.; N * N];
+                weights[N * N - 1] = 1.;
+                gpu.load_synapse_weights_named("tail-f32", &weights)?;
+            }
+            gpu.upload_temporal_input_spikes(&input)?;
+            assert_eq!(gpu.gif_step_weighted_tick(N)? as usize, N - 1);
+            assert_eq!(gpu.temporal_spikes_to_vec(N)?[N - 1], 1);
+            assert!((gpu.temporal_membrane_to_vec(N)?[N - 1] - membrane).abs() < 1e-6);
+            assert_eq!(
+                gpu.resident_state()?.adaptation.to_vec()?[N - 1],
+                adaptation
+            );
+            gpu.reset_temporal_state()?;
+            assert_eq!(gpu.temporal_membrane_to_vec(N)?[N - 1], 0.);
+            assert_eq!(gpu.resident_state()?.adaptation.to_vec()?[N - 1], 0.);
+        }
         Ok(())
     }
 

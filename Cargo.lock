@@ -198,6 +198,7 @@ dependencies = [
  "libc",
  "memmap2",
  "myelin-accelerator",
+ "neuromod",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -999,6 +1000,16 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "neuromod"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b631e8753edb47009a5da2780c8fc20d393ff225cc7c60ded442c4daa49473ad"
+dependencies = [
+ "rand 0.10.3",
+ "serde",
 ]
 
 [[package]]
