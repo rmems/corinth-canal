@@ -293,19 +293,17 @@ class LlamaCppAdapter(ModelAdapter):
         except ImportError:
             module = None
         if module is not None:
-            kwargs = {
-                "n_ctx": self.options.get("n_ctx", 2048),
-                "n_gpu_layers": self.options.get("n_gpu_layers", 0),
-                "verbose": self.options.get("verbose", False),
-            }
-            self._model = module.Llama(model_path=self.model_path, **kwargs)
+            self._model = module.Llama(
+                model_path=self.model_path,
+                n_ctx=self.options.get("n_ctx", 2048),
+                n_gpu_layers=self.options.get("n_gpu_layers", 0),
+                verbose=self.options.get("verbose", False),
+            )
             self._mode = "python"
-            self._loaded = True
-            return
-
-        configured = self.options.get("executable")
-        self._executable = _resolve_llama_cli(str(configured) if configured else None)
-        self._mode = "cli"
+        else:
+            configured = self.options.get("executable")
+            self._executable = _resolve_llama_cli(str(configured) if configured else None)
+            self._mode = "cli"
         self._loaded = True
 
     def generate(self, prompt: str, **generation: Any) -> str:
@@ -535,17 +533,7 @@ def _backend_from_artifact(source: str, model_path_str: str | None = None) -> st
 # A runner can override the backend without changing the artifact metadata.
 _RUNTIME_OVERRIDE_FIELD = "runtime_format"
 
-# Metadata fields that describe the artifact, most specific first:
-#
-#   loader_hint        ModelAdapterConfig  (configs/model_adapter_configs.toml)
-#   checkpoint_format  ExperimentManifest  (run_manifest.json)
-#   source_format      RunMatrix entries
-#   format             ModelAdapterConfig
-#
-# The *value* is authoritative, not the field name: `loader_hint` is documented
-# as a loader hint but every entry on disk carries "safetensors" or "gguf",
-# which are artifact formats. So each value is tried as a runtime name first and
-# as an artifact format second.
+# Field order is also the order used in conflict and unsupported-value diagnostics.
 _BACKEND_HINT_FIELDS = (
     "loader_hint",
     "checkpoint_format",
