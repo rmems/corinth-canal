@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import ast
 import math
+import os
 import sys
 import tempfile
 import tomllib
 import types
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
@@ -245,10 +247,17 @@ class OptionalBackendTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "llama-cli"
             exe.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            # Windows chmod only controls the read-only attribute.
             exe.chmod(0o644)
-            with mock.patch("benchmarks.models.importlib.import_module", side_effect=ImportError):
-                with self.assertRaisesRegex(BackendUnavailableError, "not executable"):
-                    LlamaCppAdapter({"path": "tiny.gguf"}, executable=str(exe)).load()
+            denied = mock.patch.object(os, "access", return_value=False)
+            with (
+                denied if os.name == "nt" else nullcontext() as access,
+                mock.patch("benchmarks.models.importlib.import_module", side_effect=ImportError),
+                self.assertRaisesRegex(BackendUnavailableError, "not executable"),
+            ):
+                LlamaCppAdapter({"path": "tiny.gguf"}, executable=str(exe)).load()
+            if access is not None:
+                access.assert_called_once_with(exe, os.X_OK)
 
     def test_generate_after_failed_load_is_unavailable(self) -> None:
         adapter = LlamaCppAdapter({"path": "tiny.gguf"})
