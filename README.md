@@ -113,6 +113,16 @@ The validation path uses `SnnDualLatentCalibrator`, which emits both the legacy
 and v1.5 SAAQ trajectories in latent telemetry output while preserving legacy
 compatibility columns.
 
+Router voltage bounding uses L2 normalization by default. To select local
+Gaussian divisive normalization for both internal-dimension and checkpoint
+routing embeddings, build with `--features saaq-divisive-normalization` (for
+example, `cargo test --no-default-features --features
+saaq-divisive-normalization`). The feature uses rectification, `alpha = 1.0`,
+`sigma = 0.1`, Gaussian bandwidth `2.0`, and radius `6`; callers can use the
+public `DivisiveNormalizationConfig` and `divisive_normalize` APIs to explore
+other settings. This changes only the normalization layer; SAAQ delta-Q
+adaptation is unchanged.
+
 ## Primary docs
 
 - `docs/ARCHITECTURE.md` — runtime architecture, module map, hidden control flow

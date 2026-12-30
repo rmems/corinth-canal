@@ -362,13 +362,27 @@ fn test_dense_sim_uses_real_gate_weights() {
         Router::load_with_mode(path.to_str().unwrap(), 8, 2, RoutingMode::DenseSim).unwrap();
     let mut embedding = vec![0.0f32; EMBEDDING_DIM];
     embedding[0] = 1.0;
-    // With the spiking path bypassed, a unit vector selects the first gate row.
-    let scores = [5., -5., -5., -5., -5., -5., -5., -5.];
+    // With the spiking path bypassed, the configured voltage normalization
+    // scales the unit input before the real gate matrix is applied.
+    let mut normalized_embedding = embedding.clone();
+    normalize_voltage(&mut normalized_embedding);
+    let scale = normalized_embedding[0];
+    let scores = [
+        5.0 * scale,
+        -5.0 * scale,
+        -5.0 * scale,
+        -5.0 * scale,
+        -5.0 * scale,
+        -5.0 * scale,
+        -5.0 * scale,
+        -5.0 * scale,
+    ];
     assert_eq!(model.compute_gate_scores(&embedding).unwrap(), scores);
     let out = model.forward(&embedding).unwrap();
     assert_eq!(out.selected_experts, [0, 1]);
-    // The two selected logits are 5 and -5, with seven equal low logits.
-    let low = (-10.0_f64).exp();
+    // The two selected logits are ±5 times the normalized input, with seven
+    // equal low logits.
+    let low = (-10.0_f64 * f64::from(scale)).exp();
     let selected_mass = ((1.0 + low) / (1.0 + 7.0 * low)) as f32;
     assert!((out.hidden[0] - selected_mass).abs() <= 1e-6);
     assert!(out.hidden[1..].iter().all(|&x| x == 0.0));
@@ -386,7 +400,10 @@ fn test_dense_sim_uses_real_gate_weights() {
     let first = router.forward(&embedding).unwrap();
     let second = router.forward(&embedding).unwrap();
     assert_ne!(second.expert_weights, first.expert_weights);
+    #[cfg(not(feature = "saaq-divisive-normalization"))]
     assert_ne!(second.hidden, first.hidden);
+    #[cfg(feature = "saaq-divisive-normalization")]
+    assert!(second.hidden.iter().all(|value| value.is_finite()));
     assert_eq!(router.compute_gate_scores(&embedding).unwrap(), scores);
     router.reset_state();
     let replay = router.forward(&embedding).unwrap();

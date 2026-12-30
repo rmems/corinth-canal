@@ -3,6 +3,8 @@
 
 use super::CheckpointBackend;
 use crate::error::{HybridError, Result};
+#[cfg(feature = "saaq-divisive-normalization")]
+use crate::normalization::{DivisiveNormalizationConfig, divisive_normalize};
 use crate::types::EMBEDDING_DIM;
 use cortex_hybrid::stage::{ReferenceStageParams, StageInput, StageSource};
 use cortex_hybrid::{AnnExecutor, AnnStage, ReferenceExecutor, StageId, StageKind, Tensor};
@@ -175,6 +177,7 @@ pub(super) fn resample_embedding(input: &[f32], target_len: usize) -> Vec<f32> {
     out
 }
 
+#[cfg(not(feature = "saaq-divisive-normalization"))]
 pub(super) fn normalize_l2(values: &mut [f32]) {
     let norm = values.iter().map(|value| value * value).sum::<f32>().sqrt();
     if norm > 1e-8 {
@@ -184,9 +187,16 @@ pub(super) fn normalize_l2(values: &mut [f32]) {
     }
 }
 
+pub(super) fn normalize_voltage(values: &mut [f32]) {
+    #[cfg(feature = "saaq-divisive-normalization")]
+    divisive_normalize(values, DivisiveNormalizationConfig::default());
+    #[cfg(not(feature = "saaq-divisive-normalization"))]
+    normalize_l2(values);
+}
+
 pub(super) fn normalize_to_internal_embedding_dim(input: &[f32]) -> Vec<f32> {
     let mut out = resample_embedding(input, EMBEDDING_DIM);
-    normalize_l2(&mut out);
+    normalize_voltage(&mut out);
     out
 }
 
@@ -249,5 +259,22 @@ mod tests {
         let input = vec![0.5; 3072];
         let out = normalize_to_internal_embedding_dim(&input);
         assert_eq!(out.len(), EMBEDDING_DIM);
+    }
+
+    #[cfg(not(feature = "saaq-divisive-normalization"))]
+    #[test]
+    fn default_voltage_normalization_keeps_l2_behavior() {
+        let mut values = [3.0, 4.0];
+        normalize_voltage(&mut values);
+        assert_eq!(values, [0.6, 0.8]);
+    }
+
+    #[cfg(feature = "saaq-divisive-normalization")]
+    #[test]
+    fn feature_voltage_normalization_uses_divisive_path() {
+        let mut values = [3.0, -4.0];
+        normalize_voltage(&mut values);
+        assert!(values[0] > 0.0);
+        assert_eq!(values[1], 0.0);
     }
 }

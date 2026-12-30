@@ -91,6 +91,7 @@ pub mod latent;
 #[cfg(feature = "cuda")]
 pub mod model;
 pub mod moe;
+pub mod normalization;
 pub mod projector;
 pub mod telemetry;
 pub mod types;
@@ -105,6 +106,7 @@ pub use latent::{
     SaaqUpdateRule, SnnDualLatentCalibrator, SnnLatentCalibrator, SnnLatentCsvExporter,
     SnnLatentSnapshot, saaq_delta_q_to_gif_threshold, saaq_tau_entry, write_saaq_tau_map,
 };
+pub use normalization::{DivisiveNormalizationConfig, divisive_normalize};
 pub use telemetry::TelemetryEncoder;
 pub use types::{
     CloudModelSpec, EMBEDDING_DIM, ModelArchitectureClass, ModelFamily, ModelTarget,
