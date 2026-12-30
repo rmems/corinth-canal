@@ -532,10 +532,7 @@ def _backend_from_artifact(source: str, model_path_str: str | None = None) -> st
     return None
 
 
-# Caller-supplied override. No producer in this repository writes it, but it
-# lets a runner force a backend without touching artifact metadata, it is the
-# only way to select the mock backend, and it is the fix the custom_artifact
-# error points at. Kept for those readers, not as a producer field.
+# A runner can override the backend without changing the artifact metadata.
 _RUNTIME_OVERRIDE_FIELD = "runtime_format"
 
 # Metadata fields that describe the artifact, most specific first:
@@ -597,14 +594,9 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
             )
         return backend
 
-    # `custom_artifact` is deferred rather than raised: it says nothing about
-    # the runtime, so a later field or the path suffix may still resolve one.
-    # An unsupported runtime is an explicit request, so it raises at once
-    # instead of being silently replaced by whatever another field implies.
     seen: list[tuple[str, str]] = []
     runtimes: list[tuple[str, str, str]] = []
     artifacts: list[tuple[str, str, str]] = []
-    deferred_error: str | None = None
     accepted = sorted(_EXPLICIT_RUNTIMES)
 
     for field in _BACKEND_HINT_FIELDS:
@@ -613,13 +605,6 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
             continue
         seen.append((field, value))
 
-        if value == "custom_artifact":
-            deferred_error = deferred_error or (
-                f"{field} 'custom_artifact' names no inference runtime; set "
-                f"{_RUNTIME_OVERRIDE_FIELD} to one of {accepted} "
-                "for this model, or give it a .gguf / .safetensors model path"
-            )
-            continue
         if value in _KNOWN_UNSUPPORTED_RUNTIMES:
             raise ValueError(
                 f"{field} {value!r} has no adapter in this package; set "
@@ -653,8 +638,14 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
     if backend is not None:
         return backend
 
-    if deferred_error is not None:
-        raise ValueError(deferred_error)
+    # A custom artifact can still resolve through another hint or its filename.
+    for field, value in seen:
+        if value == "custom_artifact":
+            raise ValueError(
+                f"{field} 'custom_artifact' names no inference runtime; set "
+                f"{_RUNTIME_OVERRIDE_FIELD} to one of {accepted} "
+                "for this model, or give it a .gguf / .safetensors model path"
+            )
 
     if seen:
         pairs = ", ".join(f"{field}={value!r}" for field, value in seen)
