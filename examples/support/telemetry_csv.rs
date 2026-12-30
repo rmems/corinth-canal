@@ -118,12 +118,14 @@ fn validate_telemetry_csv_header(
 /// replay CLI counts them as skipped, so callers handle those separately.
 pub fn parse_telemetry_row(line: &str) -> Option<corinth_canal::TelemetrySnapshot> {
     let mut fields = line.split(',');
+    let timestamp_ms = fields.next()?.parse().ok()?;
+    let mut next_reading = || fields.next().and_then(parse_finite_f32);
     let snap = corinth_canal::TelemetrySnapshot {
-        timestamp_ms: fields.next()?.parse().ok()?,
-        gpu_temp_c: parse_finite_f32(fields.next()?)?,
-        gpu_power_w: parse_finite_f32(fields.next()?)?,
-        cpu_tctl_c: parse_finite_f32(fields.next()?)?,
-        cpu_package_power_w: parse_finite_f32(fields.next()?)?,
+        timestamp_ms,
+        gpu_temp_c: next_reading()?,
+        gpu_power_w: next_reading()?,
+        cpu_tctl_c: next_reading()?,
+        cpu_package_power_w: next_reading()?,
     };
     fields.next().is_none().then_some(snap)
 }

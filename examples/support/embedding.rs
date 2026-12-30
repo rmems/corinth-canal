@@ -2,7 +2,7 @@
 //! Prompt embeddings used by the calibration runner.
 
 use std::io::Error;
-use std::process::Command;
+use std::process::{Command, Output};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptEmbeddingProvider {
@@ -59,30 +59,28 @@ fn pooled_prompt_embedding_from_ollama(
     let prefix =
         std::env::var("OLLAMA_EMBED_PREFIX").unwrap_or_else(|_| "classification: ".to_string());
 
-    let input = format!("{}{}", prefix, prompt_text);
     let payload = serde_json::json!({
         "model": model,
-        "input": input,
+        "input": format!("{prefix}{prompt_text}"),
     });
-    let payload_str = serde_json::to_string(&payload)?;
-
     let output = Command::new("curl")
-        .arg("--fail-with-body")
-        .arg("--silent")
-        .arg("--show-error")
-        .arg("--connect-timeout")
-        .arg("5")
-        .arg("--max-time")
-        .arg("30")
-        .arg("-X")
-        .arg("POST")
-        .arg(&url)
-        .arg("-H")
-        .arg("Content-Type: application/json")
+        .args(["--fail-with-body", "--silent", "--show-error"])
+        .args(["--connect-timeout", "5", "--max-time", "30"])
+        .args(["-X", "POST", &url])
+        .args(["-H", "Content-Type: application/json"])
         .arg("-d")
-        .arg(&payload_str)
+        .arg(serde_json::to_string(&payload)?)
         .output()?;
 
+    let mut embedding = parse_ollama_output(output)?;
+    if embedding.len() != target_dim {
+        embedding = resample_embedding(&embedding, target_dim);
+    }
+    normalize_embedding(&mut embedding);
+    Ok((embedding, format!("ollama:{model}")))
+}
+
+fn parse_ollama_output(output: Output) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -108,18 +106,10 @@ fn pooled_prompt_embedding_from_ollama(
         ))
     })?;
 
-    let mut embedding = response
+    response
         .embeddings
         .and_then(|mut embs| embs.pop())
-        .ok_or_else(|| Error::other("Ollama response did not contain embeddings"))?;
-
-    if embedding.len() != target_dim {
-        embedding = resample_embedding(&embedding, target_dim);
-    }
-    normalize_embedding(&mut embedding);
-
-    let label = format!("ollama:{}", model);
-    Ok((embedding, label))
+        .ok_or_else(|| Error::other("Ollama response did not contain embeddings").into())
 }
 
 /// Scale factor applied to the prompt embedding before GPU temporal upload.
