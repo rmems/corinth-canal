@@ -527,6 +527,9 @@ _EXPLICIT_RUNTIMES = {
 
 
 def _backend_from_runtime(runtime: str) -> str | None:
+    """Resolve a named runtime in a producer hint. Artifact formats supply defaults."""
+    if runtime in _FORMAT_NAMES_IN_RUNTIME_TABLE:
+        return None
     return _EXPLICIT_RUNTIMES.get(runtime)
 
 
@@ -606,7 +609,7 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
     """
     override = _normalized_field(manifest, _RUNTIME_OVERRIDE_FIELD)
     if override:
-        backend = _backend_from_runtime(override)
+        backend = _EXPLICIT_RUNTIMES.get(override)
         if backend is None:
             raise ValueError(
                 f"unsupported {_RUNTIME_OVERRIDE_FIELD} {override!r}; expected one of "
@@ -643,7 +646,7 @@ def detect_backend(manifest: Mapping[str, Any] | object) -> str:
                 f"{_RUNTIME_OVERRIDE_FIELD} to one of {accepted}"
             )
 
-        runtime = None if value in _FORMAT_NAMES_IN_RUNTIME_TABLE else _backend_from_runtime(value)
+        runtime = _backend_from_runtime(value)
         if runtime is not None:
             runtimes.append((field, value, runtime))
             continue

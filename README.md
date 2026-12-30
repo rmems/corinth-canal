@@ -13,28 +13,8 @@ This project is dual-licensed under the Apache 2.0 License or the MIT License (s
 GGUF-backed routing bridge, and SAAQ validation loop in one repository so the
 full research path can be exercised end to end.
 
-The current runtime flow is:
-
-```text
-TelemetrySnapshot
-       |
-       v  TelemetryEncoder (CPU) / project_snapshot_current (GPU)
-ternary telemetry events (+1 / 0 / -1)
-       |
-       v  SignedSplitBankBridge (CPU) / GPU input_spikes
-input spike train
-       |
-       v  SparseGifHiddenLayer (CPU) / gif_step_weighted_tick (GPU)
-hidden spike train + membrane state
-       |
-       v  Projector
-embedding [2048]
-       |
-       v  Router
-expert_weights + selected_experts + routed hidden state
-       |
-       v  SAAQ latent calibration / telemetry export
-```
+The [architecture diagram](docs/ARCHITECTURE.md#block-diagram) traces a telemetry
+snapshot through the CPU and GPU paths to expert selection and SAAQ output.
 
 ## Scope
 

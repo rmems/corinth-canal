@@ -38,27 +38,13 @@ def _normalized_value(value: Any) -> str:
 
 
 def _explicit_runtime_backend(entry: dict[str, Any]) -> str | None:
-    """Backend named by an explicit runtime field, or None when there is none.
-
-    Mirrors detect_backend's classification: `custom_artifact` is deferred,
-    known-unsupported runtimes raise, and `gguf` is an artifact format despite
-    sitting in the runtime table. Returns None when explicit runtimes disagree
-    (detect_backend raises for those entries).
-    """
-    backends = {
-        _backend_from_runtime(_normalized_value(entry[field]))
-        for field in _BACKEND_HINT_FIELDS
-        if field in entry and _is_explicit_runtime_value(entry[field])
-    }
+    """Return the named backend when the entry's runtime hints agree."""
+    backends = set()
+    for field in _BACKEND_HINT_FIELDS:
+        value = _normalized_value(entry.get(field, ""))
+        if value in _EXPLICIT_RUNTIMES and value not in _FORMAT_NAMES_IN_RUNTIME_TABLE:
+            backends.add(_EXPLICIT_RUNTIMES[value])
     return backends.pop() if len(backends) == 1 else None
-
-
-def _is_explicit_runtime_value(value: Any) -> bool:
-    normalized = _normalized_value(value)
-    return (
-        normalized not in _FORMAT_NAMES_IN_RUNTIME_TABLE
-        and _backend_from_runtime(normalized) is not None
-    )
 
 
 def _standalone_field_backend(field: str, value: Any) -> str | None:
@@ -735,7 +721,8 @@ class ModelAdapterConfigDetectionTest(unittest.TestCase):
                 # An artifact format is only a default: when an explicit
                 # runtime elsewhere in the entry decides the backend, the
                 # format alone legitimately resolves differently.
-                if explicit is not None and not _is_explicit_runtime_value(entry[field]):
+                value = _normalized_value(entry[field])
+                if explicit is not None and _backend_from_runtime(value) is None:
                     continue
                 with self.subTest(model_family=entry.get("model_family"), field=field):
                     alone_backend = _standalone_field_backend(field, entry[field])
@@ -753,9 +740,10 @@ class ModelAdapterConfigDetectionTest(unittest.TestCase):
         # (CodeRabbit review on #246).
         entry = {"model_family": "hypothetical", "format": "gguf", "loader_hint": "vllm"}
         self.assertEqual(_explicit_runtime_backend(entry), "vllm")
-        self.assertTrue(_is_explicit_runtime_value(entry["loader_hint"]))
-        self.assertFalse(_is_explicit_runtime_value(entry["format"]))
+        self.assertEqual(_backend_from_runtime("vllm"), "vllm")
+        self.assertIsNone(_backend_from_runtime("gguf"))
         self.assertEqual(detect_backend(entry), "vllm")
+        self.assertEqual(detect_backend({**entry, "runtime_format": "GGUF"}), "llama.cpp")
 
     def test_entry_field_values_stay_within_the_documented_domains(self):
         # Every artifact/runtime field set on a real entry must hold a value
