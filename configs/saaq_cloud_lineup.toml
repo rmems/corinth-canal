@@ -1,25 +1,13 @@
 # corinth-canal SAAQ 1.5 cloud model lineup.
 #
-# Parsed by cloud lineup helpers in examples/support/mod.rs.
-# This file is cloud metadata scaffolding; main example runners may wire it
-# in separately. Each [[model]] entry is a cloud metadata stub — corinth-canal
-# does not create, provision, or tear down cloud resources.
-#
-# Cloud execution is delegated to Dioscuri-Cloud. This file records
-# metadata for fail-fast validation.
-#
-# Wire-up note: this file is NOT yet loaded by `examples/saaq_latent_calibration.rs`.
-# The parsing helpers (`load_cloud_lineup`, `cloud_execution_guard`) exist
-# in `examples/support/mod.rs` and are tested, but the runner does not
-# invoke them yet. For now this config serves as a documented inventory
-# and validator for `cloud_execution_guard` unit tests.
+# Set CLOUD_LINEUP_CONFIG to validate this inventory at runner startup.
+# See docs/CLOUD_MODELS.md for the parser check and provider requirements.
+# Execution is delegated to Dioscuri-Cloud.
 #
 # Fields:
 #   slug                directory-safe identifier (used in artifact paths)
 #   family              optional model family for routing tensor selection
-#                       one of: olmoe | qwen3_moe | gemma4 | deepseek2 | llama_moe | zaya | glm4
-#                       | nemotron | lfm2_moe | slim_moe | granite_3_1_a800m | moonlight_16b_a3b
-#                       | gpt_oss | step | minimax | cohere | grin | skyworks | trinity | grok
+#                       see ModelFamily::from_alias for accepted names
 #                       leave blank when no existing corinth-canal family matches
 #   cloud_model_id      provider-qualified model identifier (passed to Dioscuri-Cloud)
 #   source_url          canonical model card or provider listing
@@ -28,16 +16,7 @@
 #   active_params       known active parameter count (informational)
 #   total_params        total parameter count including shared weights (informational)
 #   provider_format     expected runtime format on the cloud side
-#
-# Note: Cloud models are downloaded on GPU; no API keys or env vars required.
-#
-# ── SAAQ campaign tags (per-model overrides in artifact manifests) ──
-# Defaults applied by the runner unless overridden per-entry:
-#   SAAQ_RULE        = "saaq_v1_5"
-#   TELEMETRY_SOURCE = "synthetic" | "csv"
-#   REPEAT_COUNT     = 2
-#
-# No Terraform, no cloud credentials, no provider SDK code.
+#   required_env_vars   optional variable names for the startup guard (no values)
 
 # ── zai-org/GLM-4.7-Flash (MoE, 30B total / 3B active) ──
 [[model]]
