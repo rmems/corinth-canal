@@ -10,6 +10,9 @@ exclude_paths:
   - "src/moe/routing.rs"
   - "src/telemetry.rs"
   - "src/latent.rs"
+  - "src/latent/csv.rs"
+  - "src/latent/tau_map.rs"
+  - "src/latent/tests.rs"
   # Large checkpoint/safetensor parsing — by design
   - "src/moe/checkpoint.rs"
   # Private gguf/ modules split from checkpoint.rs (GH#118); same intentional complexity
