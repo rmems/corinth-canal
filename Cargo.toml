@@ -13,7 +13,7 @@ exclude = ["benchmarks/**", "pyproject.toml"]
 
 [dependencies]
 cortex-hybrid = "0.2"
-engram-parser = { version = "0.3", default-features = false }
+engram-parser = { version = "0.3", default-features = false, features = ["safetensors"] }
 hybrid-fusion = { version = "0.4", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"

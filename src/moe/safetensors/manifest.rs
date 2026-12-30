@@ -20,6 +20,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::discovery::SafetensorsCandidateSummary;
+use engram_parser::safetensors::SafetensorsTensorRecord as ParserTensorRecord;
 
 pub(super) const SAFETENSORS_EXTENSION: &str = "safetensors";
 pub(super) const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
@@ -68,7 +69,7 @@ pub(super) struct RawIndex {
 #[derive(Debug)]
 pub(super) struct ShardInspection {
     pub(super) metadata: BTreeMap<String, String>,
-    pub(super) tensors: Vec<SafetensorsTensorRecord>,
+    pub(super) tensors: Vec<ParserTensorRecord>,
 }
 
 /// Inspect a Safetensors file, sharded Safetensors index, or directory of
@@ -271,7 +272,7 @@ pub(super) fn build_manifest(
     index_file: Option<String>,
     shards: Vec<PathBuf>,
     metadata: BTreeMap<String, String>,
-    mut tensors: Vec<SafetensorsTensorRecord>,
+    mut tensors: Vec<ParserTensorRecord>,
 ) -> SafetensorsManifest {
     tensors.sort_by(|left, right| {
         left.name
@@ -290,7 +291,18 @@ pub(super) fn build_manifest(
             tensor_count: tensors.len(),
             metadata,
         },
-        tensors,
+        tensors: tensors
+            .into_iter()
+            .map(|tensor| SafetensorsTensorRecord {
+                name: tensor.name,
+                dtype: tensor.dtype,
+                shape: tensor.shape,
+                byte_size: tensor.byte_size,
+                source_shard: tensor.source_shard,
+                data_offsets: tensor.data_offsets,
+                labels: tensor.labels,
+            })
+            .collect(),
         candidates,
     }
 }
@@ -418,7 +430,7 @@ pub(super) fn parse_header(
             ));
         }
 
-        tensors.push(SafetensorsTensorRecord {
+        tensors.push(ParserTensorRecord {
             name: name.clone(),
             dtype,
             shape: shape.clone(),

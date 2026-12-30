@@ -90,7 +90,6 @@ Module boundaries worth knowing before editing:
 | `src/moe/routing.rs` | gate binding and cortex-hybrid multiplication, synthetic scoring via hybrid-fusion, normalization and resampling |
 | `src/experiment/schema.rs` | `RunMatrix` / `ExperimentManifest` / `ExperimentSummary` — the TOML matrix + `run_manifest.json` schemas the `validate_*` examples check |
 | `src/types.rs` | `TelemetrySnapshot`, `ModelFamily`, `RoutingMode`, `ProjectionMode`, `CloudModelSpec`, `EMBEDDING_DIM` |
-| `src/metric.rs` | tiny shared helper (MSE); `metric` is `pub(crate)` |
 | `examples/support/config.rs` | the env-truth surface; see boundary rule below |
 
 ### Invariants that are easy to break

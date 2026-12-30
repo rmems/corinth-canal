@@ -115,6 +115,3 @@ pub use experiment::schema::{
     ExperimentBundle, ExperimentManifest, ExperimentMetrics, ExperimentSummary, ExperimentWarning,
     ModelAdapterConfig, RunEntry, RunMatrix,
 };
-
-// New folder name metric, came out of triple code duplication
-pub(crate) mod metric;

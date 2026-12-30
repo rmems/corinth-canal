@@ -69,7 +69,7 @@ jobs:
         # and the later --locked test/check/coverage steps have nothing to
         # fail on. Fork PRs only run this hosted job (the self-hosted job is
         # fork-guarded), so this is the lockfile gate they actually get.
-        run: cargo clippy --all-targets --no-default-features --locked -- -D warnings -A dead_code
+        run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
 
       - name: Build library (CPU-only)
         run: cargo test --lib --no-default-features --locked -- --nocapture

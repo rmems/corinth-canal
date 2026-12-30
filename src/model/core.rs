@@ -168,9 +168,17 @@ impl Model {
         }
 
         let output = self.forward(snap)?;
-        let loss = crate::metric::mean_squared_error(&output.embedding, target);
-
-        Ok(loss)
+        let len = output.embedding.len().min(target.len());
+        if len == 0 {
+            return Ok(0.0);
+        }
+        let squared_error = output
+            .embedding
+            .iter()
+            .zip(target)
+            .map(|(actual, expected)| (actual - expected).powi(2))
+            .sum::<f32>();
+        Ok(squared_error / len as f32)
     }
 
     #[allow(clippy::too_many_arguments)]

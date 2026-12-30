@@ -2,12 +2,12 @@
 //! Safetensors byte-range and output-path validation helpers.
 
 use super::manifest::{
-    INDEX_UNREFERENCED_SHARDS_KEY, SafetensorsManifest, SafetensorsTensorRecord,
-    parse_unreferenced_shards_metadata,
+    INDEX_UNREFERENCED_SHARDS_KEY, SafetensorsManifest, parse_unreferenced_shards_metadata,
 };
 use super::model_load;
 use super::paths::{canonical_existing_or_parent, parent_or_current, paths_refer_to_same_file};
 use crate::error::Result;
+use engram_parser::safetensors::{SafetensorsTensorRecord, dtype_size_bytes};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -99,20 +99,6 @@ pub(super) fn expected_tensor_byte_size(
     elements
         .checked_mul(element_size)
         .ok_or_else(|| model_load(path, format!("tensor '{tensor_name}' byte size overflow")))
-}
-
-pub(crate) fn dtype_size_bytes(dtype: &str) -> Option<usize> {
-    match dtype {
-        "C128" => Some(16),
-        "F64" | "I64" | "U64" | "C64" => Some(8),
-        "F32" | "TF32" | "I32" | "U32" => Some(4),
-        "F16" | "BF16" | "I16" | "U16" => Some(2),
-        "F8_E5M2" | "F8_E4M3" | "F8_E8M0" | "I8" | "U8" | "BOOL" => Some(1),
-        // Int4 is a packed format (2 elements per byte); callers must handle
-        // packed semantics explicitly rather than using element_size * count.
-        "INT4" | "I4" | "U4" => None,
-        _ => None,
-    }
 }
 
 pub(super) fn reject_output_checkpoint_conflict(

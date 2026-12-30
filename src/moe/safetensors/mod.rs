@@ -4,8 +4,9 @@
 //!
 //! Submodules:
 //! - extractable (#116 → `rmems/engram-parser`, feature `safetensors`;
-//!   one-way inspection copy, still used locally): `discovery`, `json`,
-//!   `paths`, `manifest`, `validate`
+//!   one-way inspection copy, still used locally): `json`, `paths`,
+//!   `manifest`, `validate`
+//! - adapters to engram-parser: `discovery` (serializable candidate types)
 //! - corinth-specific, never extracted: `config` (HF config), `map`
 //!   (mmap load / token extract)
 //!

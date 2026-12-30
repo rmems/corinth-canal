@@ -6,8 +6,8 @@ use super::manifest::{
     shard_metadata_namespaced_key,
 };
 use super::paths::{canonical_existing_or_parent, parent_or_current};
-use super::validate::dtype_size_bytes;
 use super::*;
+use engram_parser::safetensors::{SafetensorsTensorRecord as ParserTensorRecord, dtype_size_bytes};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -709,7 +709,7 @@ fn detects_requested_named_moe_families() {
             "lfm2_moe.model.layers.0.feed_forward.experts.1.ffn_up.weight",
         ),
     ] {
-        let router = SafetensorsTensorRecord {
+        let router = ParserTensorRecord {
             name: router_name.to_string(),
             dtype: "F32".into(),
             shape: vec![16, 2048],
@@ -718,7 +718,7 @@ fn detects_requested_named_moe_families() {
             data_offsets: [0, 131_072],
             labels: classify_tensor(router_name, &[16, 2048]),
         };
-        let expert = SafetensorsTensorRecord {
+        let expert = ParserTensorRecord {
             name: expert_name.to_string(),
             dtype: "F16".into(),
             shape: vec![2, 2],
@@ -752,7 +752,7 @@ fn shape_guard_prevents_ambiguous_dense_gate_router_candidate() {
 #[test]
 fn discovery_does_not_double_list_experts_as_routers() {
     let expert_name = "model.router.moe.experts.0.down_proj.weight";
-    let tensor = SafetensorsTensorRecord {
+    let tensor = ParserTensorRecord {
         name: expert_name.to_string(),
         dtype: "F16".into(),
         shape: vec![2, 2],
@@ -776,7 +776,7 @@ fn discovery_does_not_double_list_experts_as_routers() {
 
 #[test]
 fn named_family_requires_router_and_expert_evidence() {
-    let tensor = SafetensorsTensorRecord {
+    let tensor = ParserTensorRecord {
         name: "granitemoe.adapter.weight".into(),
         dtype: "F16".into(),
         shape: vec![2, 2],
@@ -802,7 +802,7 @@ fn named_family_requires_router_and_expert_evidence() {
 fn unknown_expert_weight_kind_is_retained() {
     let router_name = "model.layers.0.moe.gate.weight";
     let expert_name = "model.layers.0.moe.experts.0.adapter.weight";
-    let router = SafetensorsTensorRecord {
+    let router = ParserTensorRecord {
         name: router_name.into(),
         dtype: "F32".into(),
         shape: vec![4, 2048],
@@ -811,7 +811,7 @@ fn unknown_expert_weight_kind_is_retained() {
         data_offsets: [0, 32_768],
         labels: classify_tensor(router_name, &[4, 2048]),
     };
-    let expert = SafetensorsTensorRecord {
+    let expert = ParserTensorRecord {
         name: expert_name.into(),
         dtype: "F16".into(),
         shape: vec![2, 2],
@@ -848,7 +848,7 @@ fn expert_groups_keep_parallel_layer_stacks_separate() {
     let decoder = "decoder.layers.0.moe.experts.0.w1.weight";
     let tensors = [encoder, decoder]
         .into_iter()
-        .map(|name| SafetensorsTensorRecord {
+        .map(|name| ParserTensorRecord {
             name: name.into(),
             dtype: "F16".into(),
             shape: vec![2, 2],

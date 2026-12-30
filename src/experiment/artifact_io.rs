@@ -101,11 +101,6 @@ fn parent_dir(path: &Path) -> &Path {
 
 /// `<dir>/.<name>.tmp-<pid>-<counter>`: same directory as the destination so
 /// the final `rename` is atomic and never fails with `EXDEV`.
-fn sibling_temp_path(path: &Path) -> io::Result<std::path::PathBuf> {
-    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    sibling_temp_path_with_nonce(path, nonce)
-}
-
 fn sibling_temp_path_with_nonce(path: &Path, nonce: u64) -> io::Result<std::path::PathBuf> {
     let file_name = path
         .file_name()
@@ -424,11 +419,11 @@ mod tests {
     #[test]
     fn temp_file_is_a_sibling_of_the_destination() {
         let path = Path::new("artifacts/run/run_manifest.json");
-        let temp = sibling_temp_path(path).unwrap();
+        let temp = sibling_temp_path_with_nonce(path, 0).unwrap();
         assert_eq!(temp.parent(), path.parent());
         let name = temp.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with(".run_manifest.json.tmp-"));
-        assert!(sibling_temp_path(Path::new("/")).is_err());
+        assert!(sibling_temp_path_with_nonce(Path::new("/"), 0).is_err());
     }
 
     #[test]

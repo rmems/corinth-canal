@@ -56,16 +56,6 @@ impl<'a> SafeDiagnosticData<'a> {
         self.error_category = Some(error_category);
         self
     }
-
-    pub fn with_prompt_profile(mut self, prompt_profile: &'a str) -> Self {
-        self.prompt_profile = Some(prompt_profile);
-        self
-    }
-
-    pub fn with_saaq_rule(mut self, saaq_rule: &'a str) -> Self {
-        self.saaq_rule = Some(saaq_rule);
-        self
-    }
 }
 
 pub struct CommandObserver {
@@ -465,13 +455,6 @@ fn redact_event(mut event: sentry::protocol::Event<'static>) -> sentry::protocol
     event
 }
 
-pub fn capture_top_level_error(_command: &'static str, error: &(dyn std::error::Error + 'static)) {
-    // Redaction happens in the `before_send` hook installed by `init_sentry`,
-    // so every capture site — including panics and src/gpu's capture_message —
-    // is covered without each one remembering to call a helper.
-    sentry::capture_error(error);
-}
-
 pub fn annotate_scope(
     command: &'static str,
     run_id: &str,
@@ -760,73 +743,6 @@ fn apply_scope(
         scope.remove_tag("saaq_rule");
     }
     scope.set_extra("run_id", json!(run_id));
-}
-
-// ── New Relic telemetry verification helpers ─────────────────────────────────
-//
-// These functions check whether New Relic environment variables are set and
-// provide dry-run verification so SAAQ experiment runs can document telemetry
-// health without requiring a live New Relic connection. All functions are
-// safe to call when New Relic env vars are unset — they simply report the
-// missing state.
-
-/// New Relic environment variables used by the SAAQ observability pipeline.
-pub const NR_ENV_VARS: [&str; 4] = [
-    "NR_INSERT_KEY",
-    "NR_ACCOUNT_ID",
-    "NR_QUERY_KEY",
-    "NEW_RELIC_APP_NAME",
-];
-
-/// Returns a summary of which New Relic env vars are set, for telemetry
-/// verification. Never fails — missing env vars are reported as `None`.
-pub fn new_relic_env_status() -> Vec<(&'static str, Option<String>)> {
-    NR_ENV_VARS
-        .iter()
-        .map(|&var| {
-            let value = std::env::var(var).ok().filter(|v| !v.trim().is_empty());
-            (var, value.map(|v| format!("{}chars", v.len())))
-        })
-        .collect()
-}
-
-/// Minimal New Relic env vars required for ingest telemetry.
-const NR_REQUIRED: [&str; 2] = ["NR_INSERT_KEY", "NR_ACCOUNT_ID"];
-
-/// Returns `true` only if the minimal New Relic ingest credentials are
-/// present (both `NR_INSERT_KEY` and `NR_ACCOUNT_ID` are set and non-empty).
-/// This avoids the false-positive "configured" signal when only optional
-/// vars (e.g. `NEW_RELIC_APP_NAME`) are present.
-pub fn new_relic_is_configured() -> bool {
-    NR_REQUIRED.iter().all(|&var| {
-        std::env::var(var)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .is_some()
-    })
-}
-
-/// Returns a human-readable summary of New Relic verification status, suitable
-/// for writing into experiment logs and run manifests.
-pub fn new_relic_verification_summary() -> String {
-    let status = new_relic_env_status();
-    let configured = status
-        .iter()
-        .any(|(var, value)| NR_REQUIRED.contains(var) && value.is_some());
-    let mut lines = Vec::new();
-    lines.push(format!("new_relic_configured: {configured}"));
-    for (var, value) in &status {
-        match value {
-            Some(masked) => lines.push(format!("  {var}: set ({masked})")),
-            None => lines.push(format!("  {var}: unset")),
-        }
-    }
-    if configured {
-        lines.push("telemetry_status: new_relic_available".to_owned());
-    } else {
-        lines.push("telemetry_status: dry_run_no_new_relic".to_owned());
-    }
-    lines.join("\n")
 }
 
 /// Statuses that name a terminal failure and may therefore be carried into
