@@ -3,14 +3,16 @@
 
 use super::config::HfConfig;
 use super::json::parse_json_rejecting_duplicate_keys;
-use super::manifest::{MAX_HEADER_BYTES, find_index_file, list_safetensors_files, read_index};
+use super::manifest::{
+    MAX_HEADER_BYTES, find_index_file, indexed_shards, list_safetensors_files, read_index,
+};
 use super::model_load;
-use super::paths::index_shard_path;
 use super::validate::expected_tensor_byte_size;
 use crate::error::{HybridError, Result};
 use engram_parser::f16_bits_to_f32 as f16_to_f32;
 use memmap2::Mmap;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::ops::Range;
@@ -34,7 +36,7 @@ pub struct SafetensorsMetadata {
 #[derive(Debug)]
 pub struct MappedSafetensorsCheckpoint {
     shards: Vec<MappedShard>,
-    tensor_map: std::collections::BTreeMap<String, TensorLocation>,
+    tensor_map: BTreeMap<String, TensorLocation>,
     pub metadata: SafetensorsMetadata,
 }
 
@@ -48,109 +50,133 @@ struct TensorLocation {
 
 #[derive(Debug)]
 struct MappedShard {
-    // Retained for debug introspection; not read at runtime.
-    #[allow(dead_code)]
     path: PathBuf,
     mmap: Mmap,
-    header_len: u64,
+    data_start: usize,
 }
 
-fn build_indexed_shard_map(
-    root: &Path,
-    index_path: &Path,
-) -> Result<(
-    Vec<PathBuf>,
-    std::collections::BTreeMap<String, TensorLocation>,
-)> {
-    let raw_index = read_index(index_path)?;
-    let mut shard_paths: Vec<PathBuf> = Vec::new();
-    let mut tensor_map: std::collections::BTreeMap<String, TensorLocation> =
-        std::collections::BTreeMap::new();
-    let mut shard_index_by_path: std::collections::BTreeMap<PathBuf, usize> =
-        std::collections::BTreeMap::new();
-    for (tensor_name, relative) in &raw_index.weight_map {
-        let shard_path = index_shard_path(root, index_path, relative)?;
-        let shard_idx = *shard_index_by_path
-            .entry(shard_path.clone())
-            .or_insert_with(|| {
-                let idx = shard_paths.len();
-                shard_paths.push(shard_path);
-                idx
-            });
-        tensor_map.insert(
-            tensor_name.clone(),
-            TensorLocation {
-                shard_idx,
-                dtype: String::new(),
-                shape: Vec::new(),
-                data_offsets: [0, 0],
-            },
-        );
-    }
-    Ok((shard_paths, tensor_map))
-}
-
-fn build_unsharded_shard_map(
-    shards: &[PathBuf],
-) -> Result<(
-    Vec<PathBuf>,
-    std::collections::BTreeMap<String, TensorLocation>,
-)> {
-    let mut tensor_map: std::collections::BTreeMap<String, TensorLocation> =
-        std::collections::BTreeMap::new();
-    for (shard_idx, shard_path) in shards.iter().enumerate() {
-        let file = File::open(shard_path).map_err(|e| model_load(shard_path, e.to_string()))?;
-        let mmap =
-            unsafe { Mmap::map(&file) }.map_err(|e| model_load(shard_path, e.to_string()))?;
-        let file_len = mmap.len() as u64;
+impl MappedShard {
+    fn open(path: PathBuf) -> Result<Self> {
+        let file = File::open(&path).map_err(|e| model_load(&path, e.to_string()))?;
+        // SAFETY: As with the GGUF loader, the checkpoint must not be modified
+        // while in use. Parse the header from the same mapping we keep for reads.
+        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| model_load(&path, e.to_string()))?;
         let mut len_bytes = [0u8; 8];
-        let mut reader = &mmap[..];
-        reader
+        (&mmap[..])
             .read_exact(&mut len_bytes)
-            .map_err(|e| model_load(shard_path, format!("read header length: {e}")))?;
+            .map_err(|e| model_load(&path, format!("read header length: {e}")))?;
         let header_len = u64::from_le_bytes(len_bytes);
         if header_len > MAX_HEADER_BYTES as u64 {
             return Err(model_load(
-                shard_path,
+                &path,
                 format!("header length {header_len} exceeds limit {MAX_HEADER_BYTES}"),
             ));
         }
-        if 8u64
-            .checked_add(header_len)
-            .is_none_or(|end| end > file_len)
-        {
-            return Err(model_load(shard_path, "header extends beyond file".into()));
+        let data_start = 8 + header_len as usize;
+        if data_start > mmap.len() {
+            return Err(model_load(&path, "header extends beyond file".into()));
         }
-        let header_bytes = &mmap[8..8 + header_len as usize];
-        let header = parse_json_rejecting_duplicate_keys(header_bytes, shard_path, "header")?;
-        let object = header.as_object().ok_or_else(|| {
-            model_load(
-                shard_path,
+        Ok(Self {
+            path,
+            mmap,
+            data_start,
+        })
+    }
+
+    fn index_tensors(
+        &self,
+        shard_idx: usize,
+        mut expected: Option<BTreeSet<String>>,
+        tensors: &mut BTreeMap<String, TensorLocation>,
+    ) -> Result<()> {
+        let header = parse_json_rejecting_duplicate_keys(
+            &self.mmap[8..self.data_start],
+            &self.path,
+            "header",
+        )?;
+        let Value::Object(object) = header else {
+            return Err(model_load(
+                &self.path,
                 "Safetensors header must be a JSON object".into(),
-            )
-        })?;
-        for (name, _value) in object {
+            ));
+        };
+        for (name, value) in object {
             if name == "__metadata__" {
                 continue;
             }
-            tensor_map.insert(
-                name.clone(),
-                TensorLocation {
-                    shard_idx,
-                    dtype: String::new(),
-                    shape: Vec::new(),
-                    data_offsets: [0, 0],
-                },
-            );
+            let selected = match &mut expected {
+                Some(names) => names.remove(&name),
+                None => !tensors.contains_key(&name),
+            };
+            if selected {
+                let location = self.tensor_location(shard_idx, &name, &value)?;
+                tensors.insert(name, location);
+            }
         }
+        if let Some(missing) = expected.and_then(|names| names.into_iter().next()) {
+            return Err(model_load(
+                &self.path,
+                format!("tensor '{missing}' listed in weight_map but missing from shard header"),
+            ));
+        }
+        Ok(())
     }
-    Ok((shards.to_vec(), tensor_map))
+
+    fn tensor_location(
+        &self,
+        shard_idx: usize,
+        name: &str,
+        value: &Value,
+    ) -> Result<TensorLocation> {
+        let invalid = |reason: &str| model_load(&self.path, format!("tensor '{name}' {reason}"));
+        let tensor = value
+            .as_object()
+            .ok_or_else(|| invalid("metadata must be an object"))?;
+        let dtype = tensor
+            .get("dtype")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("missing dtype"))?;
+        let as_size = |v: &Value| v.as_u64().and_then(|v| usize::try_from(v).ok());
+        let shape = tensor
+            .get("shape")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("missing shape"))?
+            .iter()
+            .map(as_size)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| invalid("invalid shape"))?;
+        let offsets = tensor
+            .get("data_offsets")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("missing data_offsets"))?;
+        let [start, end] = offsets.as_slice() else {
+            return Err(invalid("data_offsets must have length 2"));
+        };
+        let start = as_size(start).ok_or_else(|| invalid("invalid start offset"))?;
+        let end = as_size(end).ok_or_else(|| invalid("invalid end offset"))?;
+        if start > end || end > self.mmap.len() - self.data_start {
+            return Err(invalid("data range invalid"));
+        }
+        let expected = expected_tensor_byte_size(dtype, &shape, &self.path, name)?;
+        if expected != end - start {
+            return Err(invalid(&format!(
+                "byte size mismatch: expected {expected}, got {}",
+                end - start
+            )));
+        }
+        Ok(TensorLocation {
+            shard_idx,
+            dtype: dtype.to_owned(),
+            shape,
+            data_offsets: [start, end],
+        })
+    }
 }
 
 impl MappedSafetensorsCheckpoint {
-    /// Map a Safetensors directory containing `config.json` and either
-    /// `model.safetensors.index.json` (sharded) or `model.safetensors`
-    /// (single-file).
+    /// Map a directory with a Hugging Face configuration and one or more shards.
+    /// An index selects the owning shard for each tensor. Without an index,
+    /// repeated names resolve to the last shard in sorted path order.
     pub fn from_directory(path: &str) -> Result<Self> {
         let root = Path::new(path);
         if !root.is_dir() {
@@ -162,156 +188,28 @@ impl MappedSafetensorsCheckpoint {
 
         let config = Self::read_config(root)?;
 
-        // Try index-first (sharded) layout; fall back to single-file
-        let (shard_paths, mut tensor_map) = if let Some(index_path) = find_index_file(root)? {
-            build_indexed_shard_map(root, &index_path)?
-        } else {
-            let shards = list_safetensors_files(root)?;
-            if shards.is_empty() {
-                return Err(HybridError::ModelLoad {
-                    path: path.to_owned(),
-                    reason: "no .safetensors files found".into(),
-                });
-            }
-            build_unsharded_shard_map(&shards)?
+        let mut shards = Vec::new();
+        let mut tensor_map = BTreeMap::new();
+        let mut map_shard = |path, expected| -> Result<()> {
+            let shard = MappedShard::open(path)?;
+            shard.index_tensors(shards.len(), expected, &mut tensor_map)?;
+            shards.push(shard);
+            Ok(())
         };
-
-        // Map each shard and parse its header to resolve tensor dtypes/offsets
-        let mut shards: Vec<MappedShard> = Vec::new();
-        for (shard_idx, shard_path) in shard_paths.iter().enumerate() {
-            let file = File::open(shard_path).map_err(|e| model_load(shard_path, e.to_string()))?;
-            let mmap =
-                unsafe { Mmap::map(&file) }.map_err(|e| model_load(shard_path, e.to_string()))?;
-            let file_len = mmap.len() as u64;
-            let mut len_bytes = [0u8; 8];
-            let mut reader = &mmap[..];
-            reader
-                .read_exact(&mut len_bytes)
-                .map_err(|e| model_load(shard_path, format!("read header length: {e}")))?;
-            let header_len = u64::from_le_bytes(len_bytes);
-            if header_len > MAX_HEADER_BYTES as u64 {
-                return Err(model_load(
-                    shard_path,
-                    format!("header length {header_len} exceeds limit {MAX_HEADER_BYTES}"),
-                ));
+        if let Some(index_path) = find_index_file(root)? {
+            let index = read_index(&index_path)?;
+            for (path, names) in indexed_shards(root, &index_path, index.weight_map)? {
+                map_shard(path, Some(names))?;
             }
-            if 8u64
-                .checked_add(header_len)
-                .is_none_or(|end| end > file_len)
-            {
-                return Err(model_load(shard_path, "header extends beyond file".into()));
+        } else {
+            let paths = list_safetensors_files(root)?;
+            if paths.is_empty() {
+                return Err(model_load(root, "no .safetensors files found".into()));
             }
-            let header_bytes = &mmap[8..8 + header_len as usize];
-            let header = parse_json_rejecting_duplicate_keys(header_bytes, shard_path, "header")?;
-            let object = header.as_object().ok_or_else(|| {
-                model_load(
-                    shard_path,
-                    "Safetensors header must be a JSON object".into(),
-                )
-            })?;
-
-            let data_len = file_len
-                .checked_sub(8)
-                .and_then(|len| len.checked_sub(header_len))
-                .ok_or_else(|| model_load(shard_path, "data range underflow".into()))?;
-
-            for (name, value) in object {
-                if name == "__metadata__" {
-                    continue;
-                }
-                let Some(loc) = tensor_map.get_mut(name) else {
-                    continue;
-                };
-                if loc.shard_idx != shard_idx {
-                    continue;
-                }
-                let tensor = value.as_object().ok_or_else(|| {
-                    model_load(
-                        shard_path,
-                        format!("tensor '{name}' metadata must be an object"),
-                    )
-                })?;
-                let dtype = tensor
-                    .get("dtype")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        model_load(shard_path, format!("tensor '{name}' missing dtype"))
-                    })?
-                    .to_string();
-                let shape = tensor
-                    .get("shape")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        model_load(shard_path, format!("tensor '{name}' missing shape"))
-                    })?
-                    .iter()
-                    .map(|dim| {
-                        dim.as_u64()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .ok_or_else(|| {
-                                model_load(shard_path, format!("tensor '{name}' invalid shape"))
-                            })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let offsets = tensor
-                    .get("data_offsets")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        model_load(shard_path, format!("tensor '{name}' missing data_offsets"))
-                    })?;
-                if offsets.len() != 2 {
-                    return Err(model_load(
-                        shard_path,
-                        format!("tensor '{name}' data_offsets must have length 2"),
-                    ));
-                }
-                let start = offsets[0]
-                    .as_u64()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| {
-                        model_load(shard_path, format!("tensor '{name}' invalid start offset"))
-                    })?;
-                let end = offsets[1]
-                    .as_u64()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| {
-                        model_load(shard_path, format!("tensor '{name}' invalid end offset"))
-                    })?;
-                if start > end || end as u64 > data_len {
-                    return Err(model_load(
-                        shard_path,
-                        format!("tensor '{name}' data range invalid"),
-                    ));
-                }
-                let expected = expected_tensor_byte_size(&dtype, &shape, shard_path, name)?;
-                if expected != end - start {
-                    return Err(model_load(
-                        shard_path,
-                        format!(
-                            "tensor '{name}' byte size mismatch: expected {expected}, got {}",
-                            end - start
-                        ),
-                    ));
-                }
-                loc.dtype = dtype;
-                loc.shape = shape;
-                loc.data_offsets = [start, end];
-            }
-
-            shards.push(MappedShard {
-                path: shard_path.clone(),
-                mmap,
-                header_len,
-            });
-        }
-
-        // Validate that all tensors listed in weight_map were found in their declared shard
-        for (name, loc) in &tensor_map {
-            if loc.dtype.is_empty() {
-                return Err(model_load(
-                    &shard_paths[loc.shard_idx],
-                    format!("tensor '{name}' listed in weight_map but missing from shard header"),
-                ));
+            // Without an index the last sorted shard owns a repeated name.
+            // Visit it first so shadowed records need no validation or second pass.
+            for path in paths.into_iter().rev() {
+                map_shard(path, None)?;
             }
         }
 
@@ -360,7 +258,7 @@ impl MappedSafetensorsCheckpoint {
                 path: path.to_owned(),
             })?;
         let shard = &self.shards[loc.shard_idx];
-        let base = 8 + shard.header_len as usize;
+        let base = shard.data_start;
         let [start, end] = loc.data_offsets;
         Ok((loc, &shard.mmap[base + start..base + end]))
     }

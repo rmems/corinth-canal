@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Header-only Safetensors inspection and deterministic manifest generation.
 
-use super::discovery::{classify_tensor, discover_candidates};
+use super::discovery::{SafetensorsCandidateSummary, classify_tensor, discover_candidates};
 use super::json::{parse_json_rejecting_duplicate_keys, parse_metadata_object, stringify_metadata};
 use super::model_load;
 use super::paths::{
@@ -12,6 +12,8 @@ use super::validate::{
     expected_tensor_byte_size, reject_output_checkpoint_conflict, reject_tensor_data_ranges,
 };
 use crate::error::{HybridError, Result};
+pub(super) use engram_parser::safetensors::INDEX_UNREFERENCED_SHARDS_KEY;
+use engram_parser::safetensors::SafetensorsTensorRecord as ParserTensorRecord;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,16 +21,12 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::discovery::SafetensorsCandidateSummary;
-use engram_parser::safetensors::SafetensorsTensorRecord as ParserTensorRecord;
-
-pub(super) const SAFETENSORS_EXTENSION: &str = "safetensors";
+const SAFETENSORS_EXTENSION: &str = "safetensors";
 pub(super) const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
-pub(super) const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-pub(super) const INDEX_UNREFERENCED_SHARDS_KEY: &str = "index:unreferenced_shards";
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// Unambiguous boundary between shard relative path and logical metadata key in
 /// `shard:*` manifest keys (avoids ambiguity when the logical key contains `:`).
-pub(super) const SHARD_METADATA_KEY_SEP: char = '\u{001e}';
+const SHARD_METADATA_KEY_SEP: char = '\u{001e}';
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SafetensorsManifest {
@@ -62,14 +60,14 @@ pub struct SafetensorsTensorRecord {
 #[derive(Debug, Deserialize)]
 pub(super) struct RawIndex {
     #[serde(default)]
-    pub(super) metadata: BTreeMap<String, Value>,
+    metadata: BTreeMap<String, Value>,
     pub(super) weight_map: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
-pub(super) struct ShardInspection {
-    pub(super) metadata: BTreeMap<String, String>,
-    pub(super) tensors: Vec<ParserTensorRecord>,
+struct ShardInspection {
+    metadata: BTreeMap<String, String>,
+    tensors: Vec<ParserTensorRecord>,
 }
 
 /// Inspect a Safetensors file, sharded Safetensors index, or directory of
@@ -117,19 +115,19 @@ pub fn write_safetensors_manifest(
     Ok(manifest)
 }
 
-pub(super) fn inspect_single_file(path: &Path) -> Result<SafetensorsManifest> {
+fn inspect_single_file(path: &Path) -> Result<SafetensorsManifest> {
     let root = parent_or_current(path);
     let shard = inspect_shard(path, root)?;
     Ok(build_manifest(
         "single_file",
         None,
-        vec![path.to_path_buf()],
+        1,
         shard.metadata,
         shard.tensors,
     ))
 }
 
-pub(super) fn inspect_directory(root: &Path) -> Result<SafetensorsManifest> {
+fn inspect_directory(root: &Path) -> Result<SafetensorsManifest> {
     if let Some(index_path) = find_index_file(root)? {
         return inspect_index(root, &index_path);
     }
@@ -141,28 +139,50 @@ pub(super) fn inspect_directory(root: &Path) -> Result<SafetensorsManifest> {
             root.display()
         )));
     }
-    inspect_shards("directory", root, None, shards)
+    let mut metadata = BTreeMap::new();
+    let mut tensors = Vec::new();
+    for path in &shards {
+        let shard = inspect_shard(path, root)?;
+        merge_shard_metadata(&mut metadata, &relative_path(path, root), shard.metadata);
+        tensors.extend(shard.tensors);
+    }
+    Ok(build_manifest(
+        "directory",
+        None,
+        shards.len(),
+        metadata,
+        tensors,
+    ))
 }
 
-pub(super) fn inspect_index(root: &Path, index_path: &Path) -> Result<SafetensorsManifest> {
+/// Normalize paths before grouping so inspection and mapped loading agree
+/// about which file owns each tensor, including aliases like ./model.safetensors.
+pub(super) fn indexed_shards(
+    root: &Path,
+    index_path: &Path,
+    weight_map: BTreeMap<String, String>,
+) -> Result<BTreeMap<PathBuf, BTreeSet<String>>> {
+    let mut shards = BTreeMap::new();
+    for (name, relative) in weight_map {
+        let path = index_shard_path(root, index_path, &relative)?;
+        shards
+            .entry(path)
+            .or_insert_with(BTreeSet::new)
+            .insert(name);
+    }
+    Ok(shards)
+}
+
+fn inspect_index(root: &Path, index_path: &Path) -> Result<SafetensorsManifest> {
     let raw = read_index(index_path)?;
     let index_tensor_count = raw.weight_map.len();
-    let mut expected_by_shard: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-    for (tensor_name, relative) in raw.weight_map {
-        let shard_path = index_shard_path(root, index_path, &relative)?;
-        expected_by_shard
-            .entry(shard_path)
-            .or_default()
-            .insert(tensor_name);
-    }
-    let shards = expected_by_shard.keys().cloned().collect::<Vec<_>>();
+    let expected_by_shard = indexed_shards(root, index_path, raw.weight_map)?;
 
     let mut metadata = stringify_metadata("index", raw.metadata);
     metadata.remove(INDEX_UNREFERENCED_SHARDS_KEY);
-    let indexed_shards = shards.iter().cloned().collect::<BTreeSet<_>>();
     let unreferenced_shards = list_safetensors_files(root)?
         .into_iter()
-        .filter(|path| !indexed_shards.contains(path))
+        .filter(|path| !expected_by_shard.contains_key(path))
         .map(|path| relative_path(&path, root))
         .collect::<Vec<_>>();
     let unreferenced_shards_json = if unreferenced_shards.is_empty() {
@@ -175,62 +195,24 @@ pub(super) fn inspect_index(root: &Path, index_path: &Path) -> Result<Safetensor
             )
         })?)
     };
-    let index_file = Some(relative_path(index_path, root));
-    inspect_index_shards(
-        root,
-        index_file,
-        shards,
-        expected_by_shard,
-        metadata,
-        index_tensor_count,
-        unreferenced_shards_json,
-    )
-}
-
-pub(super) fn inspect_index_shards(
-    root: &Path,
-    index_file: Option<String>,
-    shards: Vec<PathBuf>,
-    expected_by_shard: BTreeMap<PathBuf, BTreeSet<String>>,
-    mut metadata: BTreeMap<String, String>,
-    index_tensor_count: usize,
-    unreferenced_shards_json: Option<String>,
-) -> Result<SafetensorsManifest> {
-    let mut tensors = Vec::new();
-    for shard_path in &shards {
-        let expected = expected_by_shard.get(shard_path).ok_or_else(|| {
-            model_load(
-                shard_path,
-                "internal error: index shard has no expected tensor set".into(),
-            )
-        })?;
-        let shard = inspect_shard(shard_path, root)?;
-        merge_shard_metadata(
-            &mut metadata,
-            &relative_path(shard_path, root),
-            shard.metadata,
-        );
-
-        let found = shard
-            .tensors
-            .iter()
-            .map(|tensor| tensor.name.clone())
-            .collect::<BTreeSet<_>>();
-        if let Some(missing) = expected.difference(&found).next() {
+    let shard_count = expected_by_shard.len();
+    let mut tensors = Vec::with_capacity(index_tensor_count);
+    for (path, mut expected) in expected_by_shard {
+        let shard = inspect_shard(&path, root)?;
+        merge_shard_metadata(&mut metadata, &relative_path(&path, root), shard.metadata);
+        for tensor in shard.tensors {
+            if expected.remove(&tensor.name) {
+                tensors.push(tensor);
+            }
+        }
+        if let Some(missing) = expected.first() {
             return Err(model_load(
-                shard_path,
+                &path,
                 format!(
                     "index maps tensor '{missing}' to this shard, but the shard header does not contain it"
                 ),
             ));
         }
-
-        tensors.extend(
-            shard
-                .tensors
-                .into_iter()
-                .filter(|tensor| expected.contains(&tensor.name)),
-        );
     }
 
     metadata.insert("index_tensor_count".into(), index_tensor_count.to_string());
@@ -239,38 +221,18 @@ pub(super) fn inspect_index_shards(
     }
 
     Ok(build_manifest(
-        "hf_index", index_file, shards, metadata, tensors,
-    ))
-}
-
-pub(super) fn inspect_shards(
-    input_kind: &str,
-    root: &Path,
-    index_file: Option<String>,
-    shards: Vec<PathBuf>,
-) -> Result<SafetensorsManifest> {
-    let mut metadata = BTreeMap::new();
-    let mut tensors = Vec::new();
-
-    for shard_path in &shards {
-        let shard = inspect_shard(shard_path, root)?;
-        merge_shard_metadata(
-            &mut metadata,
-            &relative_path(shard_path, root),
-            shard.metadata,
-        );
-        tensors.extend(shard.tensors);
-    }
-
-    Ok(build_manifest(
-        input_kind, index_file, shards, metadata, tensors,
+        "hf_index",
+        Some(relative_path(index_path, root)),
+        shard_count,
+        metadata,
+        tensors,
     ))
 }
 
 pub(super) fn build_manifest(
     input_kind: &str,
     index_file: Option<String>,
-    shards: Vec<PathBuf>,
+    shard_count: usize,
     metadata: BTreeMap<String, String>,
     mut tensors: Vec<ParserTensorRecord>,
 ) -> SafetensorsManifest {
@@ -287,7 +249,7 @@ pub(super) fn build_manifest(
         checkpoint: SafetensorsCheckpointSource {
             input_kind: input_kind.to_string(),
             index_file,
-            shard_count: shards.len(),
+            shard_count,
             tensor_count: tensors.len(),
             metadata,
         },
@@ -307,7 +269,7 @@ pub(super) fn build_manifest(
     }
 }
 
-pub(super) fn inspect_shard(path: &Path, root: &Path) -> Result<ShardInspection> {
+fn inspect_shard(path: &Path, root: &Path) -> Result<ShardInspection> {
     let mut file = File::open(path).map_err(|e| model_load(path, e.to_string()))?;
     let file_len = file
         .metadata()
@@ -346,7 +308,7 @@ pub(super) fn inspect_shard(path: &Path, root: &Path) -> Result<ShardInspection>
     parse_header(path, root, file_len, header_len_u64, header)
 }
 
-pub(super) fn parse_header(
+fn parse_header(
     path: &Path,
     root: &Path,
     file_len: u64,
@@ -430,14 +392,15 @@ pub(super) fn parse_header(
             ));
         }
 
+        let labels = classify_tensor(name, &shape);
         tensors.push(ParserTensorRecord {
             name: name.clone(),
             dtype,
-            shape: shape.clone(),
+            shape,
             byte_size,
             source_shard: source_shard.clone(),
             data_offsets: [start, end],
-            labels: classify_tensor(name, &shape),
+            labels,
         });
     }
 
@@ -500,13 +463,13 @@ pub(super) fn list_safetensors_files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(shards)
 }
 
-pub(super) fn is_regular_file(path: &Path) -> Result<bool> {
+fn is_regular_file(path: &Path) -> Result<bool> {
     fs::metadata(path)
         .map(|metadata| metadata.is_file())
         .map_err(|e| model_load(path, e.to_string()))
 }
 
-pub(super) fn read_dir_paths(root: &Path) -> Result<Vec<PathBuf>> {
+fn read_dir_paths(root: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(root).map_err(|e| model_load(root, e.to_string()))? {
         let entry = entry.map_err(|e| model_load(root, format!("read directory entry: {e}")))?;
@@ -519,7 +482,7 @@ pub(super) fn shard_metadata_namespaced_key(shard_path: &str, key: &str) -> Stri
     format!("shard:{shard_path}{SHARD_METADATA_KEY_SEP}{key}")
 }
 
-pub(super) fn namespaced_shard_metadata_logical_key(namespaced: &str) -> Option<&str> {
+fn namespaced_shard_metadata_logical_key(namespaced: &str) -> Option<&str> {
     let rest = namespaced.strip_prefix("shard:")?;
     if let Some((_, logical_key)) = rest.split_once(SHARD_METADATA_KEY_SEP) {
         return Some(logical_key);
@@ -554,7 +517,7 @@ pub(super) fn merge_shard_metadata(
     }
 }
 
-pub(super) fn has_shard_metadata_key(metadata: &BTreeMap<String, String>, key: &str) -> bool {
+fn has_shard_metadata_key(metadata: &BTreeMap<String, String>, key: &str) -> bool {
     metadata
         .keys()
         .any(|existing| namespaced_shard_metadata_logical_key(existing).is_some_and(|k| k == key))
