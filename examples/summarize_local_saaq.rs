@@ -8,23 +8,15 @@
 //! `<runs-dir>` and emits a markdown summary table to stdout.
 
 use corinth_canal::{ExperimentManifest, experiment::artifact_io};
-use std::env;
 use std::fs;
 use std::path::Path;
 
-fn classify_status(validation: &str, has_manifest: bool) -> String {
-    if validation == "completed" || validation == "ok" {
-        "ok".into()
-    } else if validation == "error"
-        || validation == "manifest_unreadable"
-        || validation.ends_with("_failed")
-        || validation == "tick_failed"
-    {
-        "error".into()
-    } else if has_manifest {
-        validation.into()
-    } else {
-        "missing".into()
+fn classify_status(validation: String) -> String {
+    match validation.as_str() {
+        "completed" | "ok" => "ok".into(),
+        "error" | "manifest_unreadable" => "error".into(),
+        _ if validation.ends_with("_failed") => "error".into(),
+        _ => validation,
     }
 }
 
@@ -67,64 +59,28 @@ fn collect_run_summaries(runs_dir: &Path, entries: &mut Vec<RunSummary>) {
             }
             Ok(false) => collect_run_summaries(&path, entries),
             Ok(true) => {
-                let summary_path = path.join("summary.json");
-                // An unreadable or truncated manifest is an error row, not a
-                // silent skip: the runner now writes atomically (RM-1447), so
-                // a bad file means something outside the runner touched it.
-                let (manifest, read_error) =
-                    match artifact_io::read_json::<ExperimentManifest>(&manifest_path) {
-                        Ok(manifest) => (Some(manifest), None),
-                        Err(error) => (None, Some(error.to_string())),
-                    };
-                if let Some(error) = &read_error {
-                    eprintln!("error: unreadable run_manifest.json: {error}");
+                let mut summary = RunSummary::unreadable(&path);
+                match artifact_io::read_json::<ExperimentManifest>(&manifest_path) {
+                    Ok(manifest) => {
+                        summary.model_slug = manifest.model_slug;
+                        summary.model_family = manifest.model_family;
+                        summary.ticks = manifest.ticks;
+                        summary.status = classify_status(manifest.validation_status);
+                        summary.manifest_unreadable = false;
+                    }
+                    Err(error) => eprintln!("error: unreadable run_manifest.json: {error}"),
                 }
-
-                let ticks = manifest.as_ref().map(|m| m.ticks).unwrap_or(0);
-                let model_slug = manifest
-                    .as_ref()
-                    .map(|m| m.model_slug.clone())
-                    .unwrap_or_else(|| "?".into());
-                let model_family = manifest
-                    .as_ref()
-                    .map(|m| m.model_family.clone())
-                    .unwrap_or_else(|| "?".into());
-                let validation = manifest
-                    .as_ref()
-                    .map(|m| m.validation_status.clone())
-                    .unwrap_or_else(|| "manifest_unreadable".into());
-
-                let run_id = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-
-                let has_manifest = true;
-                let has_summary = summary_path.exists();
-                let has_telemetry = path.join("tick_telemetry.txt").exists()
+                summary.has_summary = path.join("summary.json").exists();
+                summary.has_telemetry = path.join("tick_telemetry.txt").exists()
                     || path.join("latent_telemetry.csv").exists();
-
-                let status = classify_status(&validation, has_manifest);
-
-                entries.push(RunSummary {
-                    run_id,
-                    manifest_unreadable: read_error.is_some(),
-                    model_slug,
-                    model_family,
-                    ticks,
-                    status,
-                    has_manifest,
-                    has_summary,
-                    has_telemetry,
-                });
+                entries.push(summary);
             }
         }
     }
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 {
         eprintln!("Usage: summarize_local_saaq <runs-dir>");
         std::process::exit(1);
@@ -142,7 +98,7 @@ fn main() {
 /// Emit the report for `runs_dir`. Returns the process exit status: `0`
 /// when every readable run resolved, `2` when any directory, entry or
 /// manifest could not be read.
-pub fn run(runs_dir: &Path) -> i32 {
+fn run(runs_dir: &Path) -> i32 {
     let mut entries: Vec<RunSummary> = Vec::new();
     collect_run_summaries(runs_dir, &mut entries);
 
@@ -176,13 +132,12 @@ pub fn run(runs_dir: &Path) -> i32 {
     println!("|--------|-------|--------|-------|--------|----------|---------|-----------|");
     for e in &entries {
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | yes | {} | {} |",
             e.run_id,
             e.model_slug,
             e.model_family,
             e.ticks,
             e.status,
-            if e.has_manifest { "yes" } else { "no" },
             if e.has_summary { "yes" } else { "no" },
             if e.has_telemetry { "yes" } else { "no" },
         );
@@ -213,7 +168,6 @@ impl RunSummary {
             model_family: "?".into(),
             ticks: 0,
             status: "error".into(),
-            has_manifest: true,
             has_summary: false,
             has_telemetry: false,
         }
@@ -227,7 +181,41 @@ struct RunSummary {
     model_family: String,
     ticks: usize,
     status: String,
-    has_manifest: bool,
     has_summary: bool,
     has_telemetry: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_runs_dir(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("summarize-local-saaq-tests")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unreadable_manifest_exits_2() {
+        let dir = temp_runs_dir("bad-manifest");
+        let run_dir = dir.join("run-1");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("run_manifest.json"), b"{not json").unwrap();
+        assert_eq!(run(&dir), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clean_runs_dir_exits_0() {
+        let dir = temp_runs_dir("clean");
+        fs::create_dir_all(dir.join("run-1")).unwrap();
+        // No manifests anywhere: an empty report, not an error.
+        assert_eq!(run(&dir), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

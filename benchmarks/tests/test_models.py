@@ -45,29 +45,20 @@ def _explicit_runtime_backend(entry: dict[str, Any]) -> str | None:
     sitting in the runtime table. Returns None when explicit runtimes disagree
     (detect_backend raises for those entries).
     """
-    backends = set()
-    for field in _BACKEND_HINT_FIELDS:
-        raw = entry.get(field)
-        if raw is None:
-            continue
-        value = _normalized_value(raw)
-        if value == "custom_artifact" or value in _KNOWN_UNSUPPORTED_RUNTIMES:
-            continue
-        if value in _FORMAT_NAMES_IN_RUNTIME_TABLE:
-            continue
-        backend = _backend_from_runtime(value)
-        if backend is not None:
-            backends.add(backend)
+    backends = {
+        _backend_from_runtime(_normalized_value(entry[field]))
+        for field in _BACKEND_HINT_FIELDS
+        if field in entry and _is_explicit_runtime_value(entry[field])
+    }
     return backends.pop() if len(backends) == 1 else None
 
 
 def _is_explicit_runtime_value(value: Any) -> bool:
     normalized = _normalized_value(value)
-    if normalized == "custom_artifact" or normalized in _KNOWN_UNSUPPORTED_RUNTIMES:
-        return False
-    if normalized in _FORMAT_NAMES_IN_RUNTIME_TABLE:
-        return False
-    return _backend_from_runtime(normalized) is not None
+    return (
+        normalized not in _FORMAT_NAMES_IN_RUNTIME_TABLE
+        and _backend_from_runtime(normalized) is not None
+    )
 
 
 def _standalone_field_backend(field: str, value: Any) -> str | None:
