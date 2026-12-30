@@ -16,7 +16,10 @@ pub(in crate::moe) fn decode_packed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engram_parser::{GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, f16_bits_to_f32 as f16_to_f32};
+    use engram_parser::{
+        GGML_TYPE_IQ3_M_BLOCK, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+        f16_bits_to_f32 as f16_to_f32, packed_row_size,
+    };
 
     /// `f16` reference values, computed independently of this implementation.
     ///
@@ -110,5 +113,89 @@ mod tests {
         for (i, value) in out.iter().enumerate() {
             assert_eq!(*value, i as f32, "index {i}");
         }
+    }
+
+    /// Golden fixtures decoded by gguf-py (llama.cpp's reference package), not by
+    /// this crate, so a layout mistake in `dequant.rs` cannot also hide in the
+    /// expected values. Regenerate with `tests/fixtures/dequant/generate_golden.py`.
+    /// Uniform test payloads cannot catch ordering or field-offset
+    /// bugs because every element decodes to the same value.
+    fn golden_f32(bytes: &[u8]) -> Vec<f32> {
+        let (words, remainder) = bytes.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        words.iter().copied().map(f32::from_le_bytes).collect()
+    }
+
+    fn assert_bit_exact(label: &str, actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        let mismatches: Vec<usize> = (0..expected.len())
+            .filter(|&i| actual[i].to_bits() != expected[i].to_bits())
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "{label}: {} of {} values differ from gguf-py; first at index {} (got {}, expected {})",
+            mismatches.len(),
+            expected.len(),
+            mismatches[0],
+            actual[mismatches[0]],
+            expected[mismatches[0]],
+        );
+    }
+
+    #[test]
+    fn test_q6_k_dequant_matches_gguf_py_golden() {
+        let blocks = include_bytes!("../../../tests/fixtures/dequant/q6_k.blocks.bin");
+        let expected = golden_f32(include_bytes!(
+            "../../../tests/fixtures/dequant/q6_k.expected.f32"
+        ));
+        let actual = decode_packed(GGML_TYPE_Q6_K, blocks, &[expected.len()])
+            .expect("Q6_K golden row decodes");
+        assert_bit_exact("Q6_K", &actual, &expected);
+    }
+
+    #[test]
+    fn test_q5_k_dequant_matches_gguf_py_golden() {
+        let blocks = include_bytes!("../../../tests/fixtures/dequant/q5_k.blocks.bin");
+        let expected = golden_f32(include_bytes!(
+            "../../../tests/fixtures/dequant/q5_k.expected.f32"
+        ));
+        let actual = decode_packed(GGML_TYPE_Q5_K, blocks, &[expected.len()])
+            .expect("Q5_K golden row decodes");
+        assert_bit_exact("Q5_K", &actual, &expected);
+    }
+
+    #[test]
+    fn test_iq3_m_dequantization_synthetic() {
+        // Build a minimal IQ3_M block for width=256
+        // Block layout: d(2) + hmask(32) + qs(64) + scales(12) + scales_h(1) = 111 bytes
+        let mut row = [0u8; 111];
+        row[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
+        row[34..98].fill(0x55); // low two bits = 1, zero scales
+        let dequantized = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &row, &[256]).unwrap();
+        assert_eq!(dequantized.len(), 256);
+        // With d=1.0, scale=0, all values should be 0 regardless of q
+        for &val in &dequantized {
+            assert_eq!(val, 0.0, "expected 0.0 with zero scales, got {val}");
+        }
+    }
+
+    #[test]
+    fn test_tensor_row_size_iq3_m() {
+        // IQ3_M block size: 111 bytes per 256 elements
+        assert_eq!(packed_row_size(GGML_TYPE_IQ3_M_BLOCK, 256).unwrap(), 111);
+        assert_eq!(packed_row_size(GGML_TYPE_IQ3_M_BLOCK, 512).unwrap(), 222);
+        // Width must be divisible by 256
+        assert!(packed_row_size(GGML_TYPE_IQ3_M_BLOCK, 255).is_err());
+    }
+
+    #[test]
+    fn test_dequantize_row_iq3_m_error_paths() {
+        // Test width not divisible by 256
+        let result = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &[0u8; 111], &[255]);
+        assert!(result.is_err());
+
+        // Test row length mismatch
+        let result = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &[0u8; 110], &[256]);
+        assert!(result.is_err());
     }
 }

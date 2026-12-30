@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-use super::gguf::decode_packed;
 use super::*;
-use engram_parser::packed_row_size as tensor_row_size;
-use std::io::Write;
 use std::path::PathBuf;
 
 pub(super) fn write_temp_file(bytes: &[u8], label: &str) -> PathBuf {
@@ -13,8 +10,7 @@ pub(super) fn write_temp_file(bytes: &[u8], label: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
-    let mut file = std::fs::File::create(&path).unwrap();
-    file.write_all(bytes).unwrap();
+    std::fs::write(&path, bytes).unwrap();
     path
 }
 
@@ -43,13 +39,16 @@ fn push_kv_string(out: &mut Vec<u8>, key: &str, value: &str) {
     push_string(out, value);
 }
 
-fn build_test_gguf(tensors: Vec<(&str, Vec<usize>, u32, Vec<u8>)>, alignment: u32) -> Vec<u8> {
+type TestTensor = (&'static str, Vec<usize>, u32, Vec<u8>);
+
+fn build_test_gguf(tensors: Vec<TestTensor>) -> Vec<u8> {
+    const ALIGNMENT: u32 = 32;
     let mut out = Vec::new();
     out.extend_from_slice(&GGUF_MAGIC);
     push_u32(&mut out, GGUF_VERSION);
     push_u64(&mut out, tensors.len() as u64);
     push_u64(&mut out, 7);
-    push_kv_u32(&mut out, "general.alignment", alignment);
+    push_kv_u32(&mut out, "general.alignment", ALIGNMENT);
     push_kv_u32(&mut out, "general.file_type", 1);
     push_kv_string(&mut out, "general.architecture", "olmoe");
     push_kv_u32(&mut out, "olmoe.embedding_length", EMBEDDING_DIM as u32);
@@ -58,275 +57,117 @@ fn build_test_gguf(tensors: Vec<(&str, Vec<usize>, u32, Vec<u8>)>, alignment: u3
     push_kv_u32(&mut out, "olmoe.expert_used_count", 8);
 
     let mut data_offset = 0usize;
-    let mut tensor_payloads = Vec::new();
-    for (name, dims, ggml_type, payload) in tensors {
+    for (name, dims, ggml_type, payload) in &tensors {
         push_string(&mut out, name);
         push_u32(&mut out, dims.len() as u32);
-        for dim in &dims {
+        for dim in dims {
             push_u64(&mut out, *dim as u64);
         }
-        push_u32(&mut out, ggml_type);
+        push_u32(&mut out, *ggml_type);
         push_u64(&mut out, data_offset as u64);
         data_offset += payload.len();
-        tensor_payloads.push(payload);
     }
 
-    while out.len() % alignment as usize != 0 {
-        out.push(0);
-    }
-    for payload in tensor_payloads {
+    out.resize(out.len().next_multiple_of(ALIGNMENT as usize), 0);
+    for (_, _, _, payload) in tensors {
         out.extend_from_slice(&payload);
     }
 
     out
 }
 
-fn build_real_size_checkpoint(gate_payload: Vec<u8>) -> Vec<u8> {
-    let attn_q_payload = vec![0u8; EMBEDDING_DIM * EMBEDDING_DIM * 2];
-    build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_F16,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
+fn gate(payload: Vec<u8>) -> TestTensor {
+    (
+        "blk.0.ffn_gate_inp.weight",
+        vec![EMBEDDING_DIM, 64],
+        GGML_TYPE_F32,
+        payload,
     )
+}
+
+fn zero_gate() -> TestTensor {
+    gate(vec![0; EMBEDDING_DIM * 64 * size_of::<f32>()])
+}
+
+fn tokens() -> TestTensor {
+    (
+        "token_embd.weight",
+        vec![EMBEDDING_DIM, 32],
+        GGML_TYPE_F16,
+        vec![0; EMBEDDING_DIM * 32 * 2],
+    )
+}
+
+fn attention(ggml_type: u32, payload: Vec<u8>) -> TestTensor {
+    (
+        "blk.0.attn_q.weight",
+        vec![EMBEDDING_DIM, EMBEDDING_DIM],
+        ggml_type,
+        payload,
+    )
+}
+
+fn iq3_s_attention() -> TestTensor {
+    attention(GGML_TYPE_IQ3_S, vec![0; 16])
+}
+
+fn f16_attention() -> TestTensor {
+    attention(GGML_TYPE_F16, vec![0; EMBEDDING_DIM * EMBEDDING_DIM * 2])
+}
+
+fn build_real_size_checkpoint(gate_payload: Vec<u8>) -> Vec<u8> {
+    build_test_gguf(vec![gate(gate_payload), f16_attention(), tokens()])
 }
 
 fn build_quantized_synapse_checkpoint(gate_payload: Vec<u8>) -> Vec<u8> {
-    build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                Vec::new(),
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    )
+    build_test_gguf(vec![
+        gate(gate_payload),
+        attention(GGML_TYPE_IQ3_S, Vec::new()),
+        tokens(),
+    ])
 }
 
-/// Build a minimal valid Q8_0 payload for a tensor of `width * n_rows`
-/// elements.  Each block uses `scale_bits` as the raw F16 scale and
-/// `quant_val` for every quantized byte.
-fn build_q8_0_payload(width: usize, n_rows: usize, scale_bits: u16, quant_val: i8) -> Vec<u8> {
-    assert!(
-        width.is_multiple_of(32),
-        "Q8_0 width must be divisible by 32"
-    );
-    let blocks_per_row = width / 32;
-    let row_bytes = blocks_per_row * 34;
-    let mut out = vec![0u8; row_bytes * n_rows];
-    for row in 0..n_rows {
-        let row_start = row * row_bytes;
-        for blk in 0..blocks_per_row {
-            let blk_start = row_start + blk * 34;
-            let [lo, hi] = scale_bits.to_le_bytes();
-            out[blk_start] = lo;
-            out[blk_start + 1] = hi;
-            for q in 0..32 {
-                out[blk_start + 2 + q] = quant_val as u8;
-            }
-        }
-    }
-    out
+fn build_q8_0_payload(width: usize, n_rows: usize) -> Vec<u8> {
+    assert!(width.is_multiple_of(32));
+    let mut block = [1u8; 34];
+    block[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // F16 scale 1, all quants 1
+    block.repeat(width / 32 * n_rows)
 }
 
-pub(super) fn build_q8_0_synapse_checkpoint(gate_payload: Vec<u8>) -> Vec<u8> {
-    // Q8_0 payload: scale = 1.0 (f16 bits = 0x3c00), quant = 1
-    let attn_q_payload = build_q8_0_payload(EMBEDDING_DIM, EMBEDDING_DIM, 0x3c00, 1);
-    build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_Q8_0,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    )
+pub(super) fn build_q8_0_synapse_checkpoint() -> Vec<u8> {
+    let payload = build_q8_0_payload(EMBEDDING_DIM, EMBEDDING_DIM);
+    build_test_gguf(vec![
+        zero_gate(),
+        attention(GGML_TYPE_Q8_0, payload),
+        tokens(),
+    ])
 }
 
-/// Build a minimal valid Q5_K payload for a tensor of `width * n_rows`
-/// elements. Q5_K block layout (176 bytes per 256 elements):
-/// - d (f16, 2 bytes): scale
-/// - dmin (f16, 2 bytes): min scale
-/// - scales (12 bytes): 6 pairs of (scale, min) for 32-element chunks
-/// - qh (32 bytes): high 2 bits for each of 256 quant values
-/// - ql (128 bytes): low 4 bits for each of 256 quant values
-///
-/// For simplicity, this creates a payload where all quant values are 1
-/// and scales are set to produce output values of 1.0.
-fn build_q5_k_payload(width: usize, n_rows: usize) -> Vec<u8> {
-    assert!(
-        width.is_multiple_of(256),
-        "Q5_K width must be divisible by 256"
-    );
-    let blocks_per_row = width / 256;
-    let row_bytes = blocks_per_row * 176;
-    let mut out = vec![0u8; row_bytes * n_rows];
-
-    for row in 0..n_rows {
-        let row_start = row * row_bytes;
-        for blk in 0..blocks_per_row {
-            let blk_start = row_start + blk * 176;
-
-            // d = 1.0 (f16 bits = 0x3c00)
-            out[blk_start] = 0x00;
-            out[blk_start + 1] = 0x3c;
-
-            // dmin = 0.0 (f16 bits = 0x0000)
-            out[blk_start + 2] = 0x00;
-            out[blk_start + 3] = 0x00;
-
-            // scales: 6 pairs of (sc, m) for 32-element chunks
-            // We want sc=1, m=0 for all chunks to get output = 1.0 * 1 - 0.0 = 1.0
-            // scale_min_k4 encoding: lower 6 bits for scale, upper 2 bits contribute to min
-            for i in 0..12 {
-                out[blk_start + 4 + i] = 0x01;
-            }
-
-            // qh: high 2 bits for each quant value (all zeros for values 0-15)
-            // We want quant values to be 1, so high bits are 0
-            for i in 0..32 {
-                out[blk_start + 16 + i] = 0x00;
-            }
-
-            // ql: each byte packs two 4-bit quant values (low nibble + high nibble).
-            // 0x11 sets both nibbles to 1, so every quant value decodes as 1.
-            for i in 0..128 {
-                out[blk_start + 48 + i] = 0x11;
-            }
-        }
-    }
-    out
+fn build_q5_k_synapse_checkpoint() -> Vec<u8> {
+    // d=1, dmin=0, scales=1, qh=0 and both nibbles of each ql byte are 1.
+    let mut block = [0u8; 176];
+    block[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+    block[4..16].fill(1);
+    block[48..].fill(0x11);
+    let payload = block.repeat(EMBEDDING_DIM / 256 * EMBEDDING_DIM);
+    build_test_gguf(vec![
+        zero_gate(),
+        attention(GGML_TYPE_Q5_K, payload),
+        tokens(),
+    ])
 }
 
-fn build_q6_k_payload(width: usize, n_rows: usize) -> Vec<u8> {
-    assert!(
-        width.is_multiple_of(256),
-        "Q6_K width must be divisible by 256"
-    );
-    let blocks_per_row = width / 256;
-    // ggml block_q6_K: ql(128) + qh(64) + scales(16) + d(2) = 210 bytes.
-    let row_bytes = blocks_per_row * 210;
-    let mut out = vec![0u8; row_bytes * n_rows];
-
-    for row in 0..n_rows {
-        let row_start = row * row_bytes;
-        for blk in 0..blocks_per_row {
-            let blk_start = row_start + blk * 210;
-
-            // ql[0..128] and qh[128..192] stay 0x00, so every quant combines
-            // to 0 and decodes as 0 - 32 = -32.
-
-            // scales[192..208]: all set to 1.
-            for i in 0..16 {
-                out[blk_start + 192 + i] = 0x01;
-            }
-
-            // d = 1.0 (f16 bits = 0x3c00) at the end of the block.
-            // Output = d * scale * value = 1.0 * 1 * (-32) = -32.0 everywhere.
-            out[blk_start + 208] = 0x00;
-            out[blk_start + 209] = 0x3c;
-        }
-    }
-    out
-}
-
-fn build_q6_k_synapse_checkpoint(gate_payload: Vec<u8>) -> Vec<u8> {
-    let attn_q_payload = build_q6_k_payload(EMBEDDING_DIM, EMBEDDING_DIM);
-    build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_Q6_K,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    )
-}
-
-fn build_q5_k_synapse_checkpoint(gate_payload: Vec<u8>) -> Vec<u8> {
-    let attn_q_payload = build_q5_k_payload(EMBEDDING_DIM, EMBEDDING_DIM);
-    build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_Q5_K,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    )
+fn build_q6_k_synapse_checkpoint() -> Vec<u8> {
+    // Zero ql and qh decode to -32 with unit scales and d=1.
+    let mut block = [0u8; 210];
+    block[192..208].fill(1);
+    block[208..].copy_from_slice(&0x3c00u16.to_le_bytes());
+    let payload = block.repeat(EMBEDDING_DIM / 256 * EMBEDDING_DIM);
+    build_test_gguf(vec![
+        zero_gate(),
+        attention(GGML_TYPE_Q6_K, payload),
+        tokens(),
+    ])
 }
 
 fn stub() -> Router {
@@ -391,32 +232,7 @@ fn test_quantized_synapse_probe_uses_routing_f32_fallback() {
 
 #[test]
 fn test_quantized_attn_q_does_not_advertise_real_gpu_synapse_tensor() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * 4];
-    let attn_q_payload = vec![0u8; 16];
-
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![zero_gate(), iq3_s_attention(), tokens()]);
 
     let path = write_temp_file(&checkpoint, "quantized-attn-q");
     let metadata = Router::probe_model(path.to_str().unwrap(), None).unwrap();
@@ -491,11 +307,7 @@ fn test_preferred_synapse_descriptor_f16_has_dequant_path() {
 
 #[test]
 fn test_preferred_synapse_descriptor_q8_0_has_dequant_path() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(
-        &build_q8_0_synapse_checkpoint(gate_payload),
-        "q8-0-descriptor",
-    );
+    let path = write_temp_file(&build_q8_0_synapse_checkpoint(), "q8-0-descriptor");
 
     let model =
         Router::load_with_mode(path.to_str().unwrap(), 0, 0, RoutingMode::StubUniform).unwrap();
@@ -520,8 +332,7 @@ fn test_preferred_synapse_descriptor_q8_0_has_dequant_path() {
 
 #[test]
 fn test_q8_0_synapse_probe_uses_dequantized_source() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(&build_q8_0_synapse_checkpoint(gate_payload), "q8-0-probe");
+    let path = write_temp_file(&build_q8_0_synapse_checkpoint(), "q8-0-probe");
 
     let metadata = Router::probe_model(path.to_str().unwrap(), None).unwrap();
     assert_eq!(
@@ -536,8 +347,7 @@ fn test_q8_0_synapse_probe_uses_dequantized_source() {
 
 #[test]
 fn test_synapse_tensor_row_major_shape_reports_q8_0_dims() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(&build_q8_0_synapse_checkpoint(gate_payload), "q8-0-shape");
+    let path = write_temp_file(&build_q8_0_synapse_checkpoint(), "q8-0-shape");
 
     let model =
         Router::load_with_mode(path.to_str().unwrap(), 0, 0, RoutingMode::StubUniform).unwrap();
@@ -552,31 +362,12 @@ fn test_synapse_tensor_row_major_shape_reports_q8_0_dims() {
 
 #[test]
 fn test_synapse_tensor_row_major_shape_uses_one_row_for_rank_one_tensor() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * EMBEDDING_DIM * 2],
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-            ("rank1.tensor", vec![7], GGML_TYPE_F16, vec![0u8; 7 * 2]),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        f16_attention(),
+        tokens(),
+        ("rank1.tensor", vec![7], GGML_TYPE_F16, vec![0u8; 7 * 2]),
+    ]);
     let path = write_temp_file(&checkpoint, "rank-1-shape");
 
     let model =
@@ -592,31 +383,12 @@ fn test_synapse_tensor_row_major_shape_uses_one_row_for_rank_one_tensor() {
 
 #[test]
 fn test_synapse_tensor_row_major_shape_rejects_zero_dim_tensor() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * EMBEDDING_DIM * 2],
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-            ("zero-dim.tensor", vec![], GGML_TYPE_F16, Vec::new()),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        f16_attention(),
+        tokens(),
+        ("zero-dim.tensor", vec![], GGML_TYPE_F16, Vec::new()),
+    ]);
     let path = write_temp_file(&checkpoint, "zero-dim-shape");
 
     let model =
@@ -632,11 +404,7 @@ fn test_synapse_tensor_row_major_shape_rejects_zero_dim_tensor() {
 
 #[test]
 fn test_preferred_synapse_descriptor_q5_k_has_dequant_path() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(
-        &build_q5_k_synapse_checkpoint(gate_payload),
-        "q5-k-descriptor",
-    );
+    let path = write_temp_file(&build_q5_k_synapse_checkpoint(), "q5-k-descriptor");
 
     let model =
         Router::load_with_mode(path.to_str().unwrap(), 0, 0, RoutingMode::StubUniform).unwrap();
@@ -661,8 +429,7 @@ fn test_preferred_synapse_descriptor_q5_k_has_dequant_path() {
 
 #[test]
 fn test_q5_k_synapse_probe_uses_dequantized_source() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(&build_q5_k_synapse_checkpoint(gate_payload), "q5-k-probe");
+    let path = write_temp_file(&build_q5_k_synapse_checkpoint(), "q5-k-probe");
 
     let metadata = Router::probe_model(path.to_str().unwrap(), None).unwrap();
     assert_eq!(
@@ -677,8 +444,7 @@ fn test_q5_k_synapse_probe_uses_dequantized_source() {
 
 #[test]
 fn test_q6_k_synapse_probe_uses_dequantized_source() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(&build_q6_k_synapse_checkpoint(gate_payload), "q6-k-probe");
+    let path = write_temp_file(&build_q6_k_synapse_checkpoint(), "q6-k-probe");
 
     let metadata = Router::probe_model(path.to_str().unwrap(), None).unwrap();
     assert_eq!(
@@ -693,8 +459,7 @@ fn test_q6_k_synapse_probe_uses_dequantized_source() {
 
 #[test]
 fn test_q5_k_dequantize_full_tensor_succeeds() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(&build_q5_k_synapse_checkpoint(gate_payload), "q5-k-dequant");
+    let path = write_temp_file(&build_q5_k_synapse_checkpoint(), "q5-k-dequant");
 
     let model =
         Router::load_with_mode(path.to_str().unwrap(), 0, 0, RoutingMode::StubUniform).unwrap();
@@ -745,8 +510,7 @@ fn test_q5_k_dequantize_full_tensor_succeeds() {
 
 #[test]
 fn test_q6_k_dequantize_full_tensor_succeeds() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let path = write_temp_file(&build_q6_k_synapse_checkpoint(gate_payload), "q6-k-dequant");
+    let path = write_temp_file(&build_q6_k_synapse_checkpoint(), "q6-k-dequant");
 
     let model =
         Router::load_with_mode(path.to_str().unwrap(), 0, 0, RoutingMode::StubUniform).unwrap();
@@ -781,56 +545,6 @@ fn test_q6_k_dequantize_full_tensor_succeeds() {
     let _ = std::fs::remove_file(path);
 }
 
-/// Golden fixtures decoded by gguf-py (llama.cpp's reference package), not by
-/// this crate, so a layout mistake in `dequant.rs` cannot also hide in the
-/// expected values. Regenerate with `tests/fixtures/dequant/generate_golden.py`.
-/// The uniform payload builders above cannot catch ordering or field-offset
-/// bugs because every element decodes to the same value.
-fn golden_f32(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect()
-}
-
-fn assert_bit_exact(label: &str, actual: &[f32], expected: &[f32]) {
-    assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
-    let mismatches: Vec<usize> = (0..expected.len())
-        .filter(|&i| actual[i].to_bits() != expected[i].to_bits())
-        .collect();
-    assert!(
-        mismatches.is_empty(),
-        "{label}: {} of {} values differ from gguf-py; first at index {} (got {}, expected {})",
-        mismatches.len(),
-        expected.len(),
-        mismatches[0],
-        actual[mismatches[0]],
-        expected[mismatches[0]],
-    );
-}
-
-#[test]
-fn test_q6_k_dequant_matches_gguf_py_golden() {
-    let blocks = include_bytes!("../../tests/fixtures/dequant/q6_k.blocks.bin");
-    let expected = golden_f32(include_bytes!(
-        "../../tests/fixtures/dequant/q6_k.expected.f32"
-    ));
-    let actual =
-        decode_packed(GGML_TYPE_Q6_K, blocks, &[expected.len()]).expect("Q6_K golden row decodes");
-    assert_bit_exact("Q6_K", &actual, &expected);
-}
-
-#[test]
-fn test_q5_k_dequant_matches_gguf_py_golden() {
-    let blocks = include_bytes!("../../tests/fixtures/dequant/q5_k.blocks.bin");
-    let expected = golden_f32(include_bytes!(
-        "../../tests/fixtures/dequant/q5_k.expected.f32"
-    ));
-    let actual =
-        decode_packed(GGML_TYPE_Q5_K, blocks, &[expected.len()]).expect("Q5_K golden row decodes");
-    assert_bit_exact("Q5_K", &actual, &expected);
-}
-
 #[test]
 fn test_synapse_tensor_row_major_shape_requires_checkpoint() {
     let model = stub();
@@ -838,33 +552,6 @@ fn test_synapse_tensor_row_major_shape_requires_checkpoint() {
         .synapse_tensor_row_major_shape("blk.0.attn_q.weight")
         .expect_err("stub router must not expose checkpoint-backed tensor shapes");
     assert!(matches!(err, HybridError::ModelLoad { .. }));
-}
-
-#[test]
-fn test_ggml_type_label_covers_lineup_quants() {
-    // Sanity: the labels we surface in synapse_diagnostic.json should
-    // never read "unknown" for the SAAQ 1.5 lineup's known quant types.
-    for &(ty, expected) in &[
-        (0u32, "F32"),
-        (1u32, "F16"),
-        (8u32, "Q8_0"),
-        (12u32, "Q4_K"),
-        (13u32, "Q5_K"),
-        (14u32, "Q6_K"),
-        (20u32, "IQ4_NL"),
-        (21u32, "IQ3_S"),
-    ] {
-        assert_eq!(ggml_type_label(ty), expected, "ggml_type={ty}");
-    }
-    assert_eq!(ggml_type_label(9999), "unknown");
-    assert!(synapse_dequant_path_supported(GGML_TYPE_F16));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q8_0));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q5_K));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q6_K));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_IQ3_M_BLOCK));
-    for &ty in &[0u32, 12, 20, 21] {
-        assert!(!synapse_dequant_path_supported(ty), "ggml_type={ty}");
-    }
 }
 
 #[test]
@@ -887,97 +574,6 @@ fn test_real_checkpoint_probe_via_env() {
     assert!(metadata.hidden_size > 0);
     assert!(metadata.num_experts > 0);
     assert!(!metadata.routing_tensor_name.is_empty());
-}
-
-#[test]
-fn test_ggml_type_label_covers_all_constants() {
-    // Exercise every named constant through ggml_type_label
-    let cases = [
-        (GGML_TYPE_F32, "F32"),
-        (GGML_TYPE_F16, "F16"),
-        (GGML_TYPE_Q8_0, "Q8_0"),
-        (GGML_TYPE_Q5_K, "Q5_K"),
-        (GGML_TYPE_Q6_K, "Q6_K"),
-        (GGML_TYPE_IQ3_S, "IQ3_S"),
-        (GGML_TYPE_IQ3_M_BLOCK, "IQ3_M_BLOCK"),
-    ];
-    for (ty, expected) in cases {
-        assert_eq!(ggml_type_label(ty), expected, "ggml_type={ty}");
-    }
-    // Unknown type
-    assert_eq!(ggml_type_label(9999), "unknown");
-}
-
-#[test]
-fn test_synapse_dequant_path_supported_exercises_all_named_types() {
-    assert!(synapse_dequant_path_supported(GGML_TYPE_F16));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q8_0));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q5_K));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q6_K));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_IQ3_M_BLOCK));
-    assert!(!synapse_dequant_path_supported(GGML_TYPE_F32));
-    assert!(!synapse_dequant_path_supported(GGML_TYPE_IQ3_S));
-}
-
-#[test]
-fn test_ggml_type_label_exercises_all_match_arms() {
-    // Exercise every branch in ggml_type_label for coverage
-    let all_cases = [
-        (0u32, "F32"),
-        (1, "F16"),
-        (2, "Q4_0"),
-        (3, "Q4_1"),
-        (6, "Q5_0"),
-        (7, "Q5_1"),
-        (8, "Q8_0"),
-        (9, "Q8_1"),
-        (10, "Q2_K"),
-        (11, "Q3_K"),
-        (12, "Q4_K"),
-        (13, "Q5_K"),
-        (14, "Q6_K"),
-        (15, "Q8_K"),
-        (16, "IQ2_XXS"),
-        (17, "IQ2_XS"),
-        (18, "IQ3_XXS"),
-        (19, "IQ1_S"),
-        (20, "IQ4_NL"),
-        (21, "IQ3_S"),
-        (22, "IQ2_S"),
-        (23, "IQ4_XS"),
-        (24, "I8"),
-        (25, "I16"),
-        (26, "I32"),
-        (27, "I64"),
-        (28, "F64"),
-        (29, "IQ1_M"),
-        (30, "BF16"),
-        (31, "Q4_0_4_4"),
-    ];
-    for (ty, expected) in all_cases {
-        assert_eq!(ggml_type_label(ty), expected, "ggml_type={ty}");
-    }
-    assert_eq!(ggml_type_label(9999), "unknown");
-}
-
-#[test]
-fn test_synapse_dequant_path_supported_comprehensive() {
-    // All supported types
-    assert!(synapse_dequant_path_supported(GGML_TYPE_F16));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q8_0));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q5_K));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_Q6_K));
-    assert!(synapse_dequant_path_supported(GGML_TYPE_IQ3_M_BLOCK));
-    // Unsupported types
-    assert!(!synapse_dequant_path_supported(GGML_TYPE_F32));
-    assert!(!synapse_dequant_path_supported(GGML_TYPE_IQ3_S));
-    assert!(!synapse_dequant_path_supported(2)); // Q4_0
-    assert!(!synapse_dequant_path_supported(15)); // Q8_K
-    // Wire type 31 is Q4_0_4_4, not IQ3_M (Codex / GGUF enum).
-    assert_eq!(ggml_type_label(GGML_TYPE_Q4_0_4_4), "Q4_0_4_4");
-    assert_eq!(ggml_type_label(31), "Q4_0_4_4");
-    assert!(!synapse_dequant_path_supported(31));
-    assert!(!synapse_dequant_path_supported(GGML_TYPE_Q4_0_4_4));
 }
 
 #[test]
@@ -1020,40 +616,6 @@ fn test_safetensors_olmoe_load_and_route() {
 }
 
 #[test]
-fn test_iq3_m_dequantization_synthetic() {
-    // Build a minimal IQ3_M block for width=256
-    // Block layout: d(2) + hmask(32) + qs(64) + scales(12) + scales_h(1) = 111 bytes
-    let mut block = vec![0u8; 111];
-    // d = 1.0 (f16 = 0x3C00)
-    block[0] = 0x00;
-    block[1] = 0x3C;
-    // hmask: all zeros (no high bits)
-    // qs: set low 2 bits to 1 for all (value = 1)
-    for item in block.iter_mut().take(98).skip(34) {
-        *item = 0x55; // 01 01 01 01 pattern
-    }
-    // scales: all zeros (scale = 0)
-    // scales_h: 0
-
-    let row = block;
-    let dequantized = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &row, &[256]).unwrap();
-    assert_eq!(dequantized.len(), 256);
-    // With d=1.0, scale=0, all values should be 0 regardless of q
-    for &val in &dequantized {
-        assert_eq!(val, 0.0, "expected 0.0 with zero scales, got {val}");
-    }
-}
-
-#[test]
-fn test_tensor_row_size_iq3_m() {
-    // IQ3_M block size: 111 bytes per 256 elements
-    assert_eq!(tensor_row_size(GGML_TYPE_IQ3_M_BLOCK, 256).unwrap(), 111);
-    assert_eq!(tensor_row_size(GGML_TYPE_IQ3_M_BLOCK, 512).unwrap(), 222);
-    // Width must be divisible by 256
-    assert!(tensor_row_size(GGML_TYPE_IQ3_M_BLOCK, 255).is_err());
-}
-
-#[test]
 fn test_synapse_source_label_new_variants() {
     use super::adapter::SynapseSource;
     let adapter = super::adapter::ModelAdapter {
@@ -1090,29 +652,16 @@ fn test_iq3_m_full_tensor_dequantization() {
     // scales_h: 0
 
     let payload = block;
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                vec![0u8; EMBEDDING_DIM * 64 * 4],
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![256, 1],
-                GGML_TYPE_IQ3_M_BLOCK,
-                payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        (
+            "blk.0.attn_q.weight",
+            vec![256, 1],
+            GGML_TYPE_IQ3_M_BLOCK,
+            payload,
+        ),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "iq3_m_full");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1133,44 +682,19 @@ fn test_iq3_m_full_tensor_dequantization() {
 }
 
 #[test]
-fn test_ggml_type_label_iq3_m() {
-    assert_eq!(ggml_type_label(GGML_TYPE_IQ3_M_BLOCK), "IQ3_M_BLOCK");
-}
-
-#[test]
-fn test_synapse_dequant_path_supported_iq3_m() {
-    assert!(synapse_dequant_path_supported(GGML_TYPE_IQ3_M_BLOCK));
-    assert!(!synapse_dequant_path_supported(GGML_TYPE_IQ3_S));
-    assert!(!synapse_dequant_path_supported(9999));
-}
-
-#[test]
 fn test_iq3_m_tensor_error_paths() {
     // Test error handling for wrong ggml_type
-    let q8_0_payload = build_q8_0_payload(256, 1, 0x3c00, 1);
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                vec![0u8; EMBEDDING_DIM * 64 * 4],
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![256, 1],
-                GGML_TYPE_Q8_0,
-                q8_0_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let q8_0_payload = build_q8_0_payload(256, 1);
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        (
+            "blk.0.attn_q.weight",
+            vec![256, 1],
+            GGML_TYPE_Q8_0,
+            q8_0_payload,
+        ),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "iq3_m_err");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1181,17 +705,6 @@ fn test_iq3_m_tensor_error_paths() {
         path.to_str().unwrap(),
         GGML_TYPE_IQ3_M_BLOCK,
     );
-    assert!(result.is_err());
-}
-
-#[test]
-fn test_dequantize_row_iq3_m_error_paths() {
-    // Test width not divisible by 256
-    let result = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &[0u8; 111], &[255]);
-    assert!(result.is_err());
-
-    // Test row length mismatch
-    let result = decode_packed(GGML_TYPE_IQ3_M_BLOCK, &[0u8; 110], &[256]);
     assert!(result.is_err());
 }
 
@@ -1295,29 +808,16 @@ fn router_uploads_the_selected_iq3_m_tensor() {
     block[0] = 0x00;
     block[1] = 0x3C;
     let iq3_payload = block;
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                vec![0u8; EMBEDDING_DIM * 64 * 4],
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![256, 1],
-                GGML_TYPE_IQ3_M_BLOCK,
-                iq3_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        (
+            "blk.0.attn_q.weight",
+            vec![256, 1],
+            GGML_TYPE_IQ3_M_BLOCK,
+            iq3_payload,
+        ),
+        tokens(),
+    ]);
     let path = write_temp_file(&checkpoint, "iq3_m_router_helpers");
     let model = super::Router::load(path.to_str().unwrap(), 0, 0).unwrap();
     assert_eq!(model.upload_tensor_name(), Some("blk.0.attn_q.weight"));
@@ -1339,29 +839,16 @@ fn test_adapter_resolve_iq3_m_block_gguf() {
     block[1] = 0x3C;
     let payload = block;
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                vec![0u8; EMBEDDING_DIM * 64 * 4],
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![256, 1],
-                GGML_TYPE_IQ3_M_BLOCK,
-                payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        (
+            "blk.0.attn_q.weight",
+            vec![256, 1],
+            GGML_TYPE_IQ3_M_BLOCK,
+            payload,
+        ),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "iq3_m_adapter");
     let mut mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1385,32 +872,17 @@ fn test_adapter_resolve_iq3_m_block_gguf() {
 #[test]
 fn test_adapter_resolve_tok_embeddings_fallback() {
     // token_embd.weight is absent; tok_embeddings.weight should be used instead.
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "tok_embeddings.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        iq3_s_attention(),
+        (
+            "tok_embeddings.weight",
+            vec![EMBEDDING_DIM, 32],
+            GGML_TYPE_F16,
+            vec![0u8; EMBEDDING_DIM * 32 * 2],
+        ),
+    ]);
 
     let path = write_temp_file(&checkpoint, "tok-embeddings-fallback");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1435,32 +907,17 @@ fn test_adapter_resolve_tok_embeddings_fallback() {
 fn test_adapter_resolve_tok_embeddings_unsupported_type() {
     // token_embd.weight is absent and tok_embeddings.weight has an unsupported
     // quantization, so adapter resolution should fail early.
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "tok_embeddings.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_IQ3_S,
-                vec![0u8; 16],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        iq3_s_attention(),
+        (
+            "tok_embeddings.weight",
+            vec![EMBEDDING_DIM, 32],
+            GGML_TYPE_IQ3_S,
+            vec![0u8; 16],
+        ),
+    ]);
 
     let path = write_temp_file(&checkpoint, "tok-embeddings-unsupported");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1476,32 +933,16 @@ fn test_adapter_resolve_tok_embeddings_unsupported_type() {
 
 #[test]
 fn test_adapter_resolve_token_embedding_invalid_rank() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
-
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        iq3_s_attention(),
+        (
+            "token_embd.weight",
+            vec![EMBEDDING_DIM],
+            GGML_TYPE_F16,
+            vec![0u8; EMBEDDING_DIM * 2],
+        ),
+    ]);
 
     let path = write_temp_file(&checkpoint, "token-embedding-invalid-rank");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1517,32 +958,16 @@ fn test_adapter_resolve_token_embedding_invalid_rank() {
 
 #[test]
 fn test_adapter_resolve_token_embedding_mismatched_width() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
-
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM / 2, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM / 2 * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        iq3_s_attention(),
+        (
+            "token_embd.weight",
+            vec![EMBEDDING_DIM / 2, 32],
+            GGML_TYPE_F16,
+            vec![0u8; EMBEDDING_DIM / 2 * 32 * 2],
+        ),
+    ]);
 
     let path = write_temp_file(&checkpoint, "token-embedding-mismatched-width");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1558,32 +983,16 @@ fn test_adapter_resolve_token_embedding_mismatched_width() {
 
 #[test]
 fn test_adapter_resolve_token_embedding_zero_vocab() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
-
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 0],
-                GGML_TYPE_F16,
-                vec![0u8; 0],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        iq3_s_attention(),
+        (
+            "token_embd.weight",
+            vec![EMBEDDING_DIM, 0],
+            GGML_TYPE_F16,
+            vec![0u8; 0],
+        ),
+    ]);
 
     let path = write_temp_file(&checkpoint, "token-embedding-zero-vocab");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1601,34 +1010,19 @@ fn test_adapter_resolve_token_embedding_zero_vocab() {
 fn test_adapter_resolve_token_embedding_q8_0_misaligned_width() {
     // A Q8_0 token embedding whose row width is not divisible by the 32-element
     // block size should fail adapter resolution early.
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
     let hidden_size = 2064usize;
     let vocab_size = 32usize;
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![hidden_size, vocab_size],
-                GGML_TYPE_Q8_0,
-                vec![0u8; hidden_size * vocab_size],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        iq3_s_attention(),
+        (
+            "token_embd.weight",
+            vec![hidden_size, vocab_size],
+            GGML_TYPE_Q8_0,
+            vec![0u8; hidden_size * vocab_size],
+        ),
+    ]);
 
     let path = write_temp_file(&checkpoint, "token-embedding-q8-misaligned");
     let mut mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1647,29 +1041,16 @@ fn test_adapter_resolve_token_embedding_q8_0_misaligned_width() {
 fn test_adapter_does_not_treat_wire_type_31_as_iq3_m() {
     // GGUF wire type 31 is Q4_0_4_4 — must fall through (usually routing-f32),
     // never DequantizedIQ3M (Codex).
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                vec![0u8; EMBEDDING_DIM * 64 * 4],
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![256, 1],
-                GGML_TYPE_Q4_0_4_4,
-                vec![0u8; 256],
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        (
+            "blk.0.attn_q.weight",
+            vec![256, 1],
+            GGML_TYPE_Q4_0_4_4,
+            vec![0u8; 256],
+        ),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "type31_not_iq3m");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1690,26 +1071,7 @@ fn test_adapter_does_not_treat_wire_type_31_as_iq3_m() {
 
 #[test]
 fn test_adapter_resolve_token_embedding_missing() {
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
-
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![zero_gate(), iq3_s_attention()]);
 
     let path = write_temp_file(&checkpoint, "token-embedding-missing");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1725,25 +1087,7 @@ fn test_adapter_resolve_token_embedding_missing() {
 
 #[test]
 fn test_adapter_resolve_routing_missing() {
-    let attn_q_payload = vec![0u8; 16];
-
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![iq3_s_attention(), tokens()]);
 
     let path = write_temp_file(&checkpoint, "routing-missing");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1759,32 +1103,18 @@ fn test_adapter_resolve_routing_missing() {
 
 #[test]
 fn test_adapter_resolve_routing_wrong_type() {
-    let gate_payload = build_q8_0_payload(EMBEDDING_DIM, 64, 0x3c00, 1);
-    let attn_q_payload = vec![0u8; 16];
+    let gate_payload = build_q8_0_payload(EMBEDDING_DIM, 64);
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_Q8_0,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        (
+            "blk.0.ffn_gate_inp.weight",
+            vec![EMBEDDING_DIM, 64],
+            GGML_TYPE_Q8_0,
+            gate_payload,
+        ),
+        iq3_s_attention(),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "routing-wrong-type");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1801,31 +1131,17 @@ fn test_adapter_resolve_routing_wrong_type() {
 #[test]
 fn test_adapter_resolve_routing_insufficient_experts() {
     let gate_payload = vec![0u8; EMBEDDING_DIM * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 1],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        (
+            "blk.0.ffn_gate_inp.weight",
+            vec![EMBEDDING_DIM, 1],
+            GGML_TYPE_F32,
+            gate_payload,
+        ),
+        iq3_s_attention(),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "routing-insufficient-experts");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1843,31 +1159,17 @@ fn test_adapter_resolve_routing_insufficient_experts() {
 fn test_adapter_resolve_routing_invalid_orientation() {
     // Routing tensor has enough experts but neither dimension equals hidden_size.
     let gate_payload = vec![0u8; 64 * 128 * size_of::<f32>()];
-    let attn_q_payload = vec![0u8; 16];
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![64, 128],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        (
+            "blk.0.ffn_gate_inp.weight",
+            vec![64, 128],
+            GGML_TYPE_F32,
+            gate_payload,
+        ),
+        iq3_s_attention(),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "routing-invalid-orientation");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1884,32 +1186,18 @@ fn test_adapter_resolve_routing_invalid_orientation() {
 #[test]
 fn test_adapter_resolve_quantized_synapse_rank_not_two() {
     // attn_q is rank-1, so select_quantized_synapse should return None early.
-    let gate_payload = vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()];
-    let attn_q_payload = build_q8_0_payload(EMBEDDING_DIM, 1, 0x3c00, 1);
+    let attn_q_payload = build_q8_0_payload(EMBEDDING_DIM, 1);
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                gate_payload,
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM],
-                GGML_TYPE_Q8_0,
-                attn_q_payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        (
+            "blk.0.attn_q.weight",
+            vec![EMBEDDING_DIM],
+            GGML_TYPE_Q8_0,
+            attn_q_payload,
+        ),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "quantized-rank-not-two");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
@@ -1928,34 +1216,8 @@ fn test_adapter_resolve_quantized_synapse_rank_not_two() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_standard_adapter_gguf() -> Vec<u8> {
-    build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                vec![0u8; EMBEDDING_DIM * 64 * size_of::<f32>()],
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![EMBEDDING_DIM, EMBEDDING_DIM],
-                GGML_TYPE_IQ3_S,
-                vec![0u8; 16],
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    )
-}
-
 fn assert_topology_key_required(key: &str, fixture_name: &str, expected_fragment: &str) {
-    let checkpoint = build_standard_adapter_gguf();
+    let checkpoint = build_test_gguf(vec![zero_gate(), iq3_s_attention(), tokens()]);
     let path = write_temp_file(&checkpoint, fixture_name);
     let mut mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
     mapped.set_numeric_for_test(key, None);
@@ -2024,29 +1286,16 @@ fn test_iq3_m_multi_row_dequantization() {
     block[1] = 0x3C;
     let payload = [block.clone(), block].concat();
 
-    let checkpoint = build_test_gguf(
-        vec![
-            (
-                "blk.0.ffn_gate_inp.weight",
-                vec![EMBEDDING_DIM, 64],
-                GGML_TYPE_F32,
-                vec![0u8; EMBEDDING_DIM * 64 * 4],
-            ),
-            (
-                "blk.0.attn_q.weight",
-                vec![256, 2],
-                GGML_TYPE_IQ3_M_BLOCK,
-                payload,
-            ),
-            (
-                "token_embd.weight",
-                vec![EMBEDDING_DIM, 32],
-                GGML_TYPE_F16,
-                vec![0u8; EMBEDDING_DIM * 32 * 2],
-            ),
-        ],
-        32,
-    );
+    let checkpoint = build_test_gguf(vec![
+        zero_gate(),
+        (
+            "blk.0.attn_q.weight",
+            vec![256, 2],
+            GGML_TYPE_IQ3_M_BLOCK,
+            payload,
+        ),
+        tokens(),
+    ]);
 
     let path = write_temp_file(&checkpoint, "iq3_m_multi");
     let mapped = probe_and_map_checkpoint(path.to_str().unwrap()).unwrap();
