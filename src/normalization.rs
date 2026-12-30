@@ -4,7 +4,7 @@
 /// Parameters for one-dimensional Carandini-Heeger divisive normalization.
 ///
 /// The routing embedding is treated as an ordered population. Each component
-/// pools squared, rectified activity from a finite Gaussian neighborhood.
+/// pools squared, rectified activity with a finite Gaussian neighborhood.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DivisiveNormalizationConfig {
     /// Semi-saturation constant (the equation adds `sigma²`).
@@ -58,14 +58,12 @@ pub fn divisive_normalize(values: &mut [f32], config: DivisiveNormalizationConfi
             .saturating_add(1)
             .min(values.len());
         let mut pooled = 0.0f32;
-        let mut weight_sum = 0.0f32;
         for (j, &neighbor) in rectified.iter().enumerate().take(end).skip(start) {
             let distance = i.abs_diff(j) as f32;
             let weight = (-0.5 * (distance / config.bandwidth).powi(2)).exp();
             pooled += weight * neighbor * neighbor;
-            weight_sum += weight;
         }
-        let denominator = sigma2 + pooled / weight_sum.max(f32::MIN_POSITIVE);
+        let denominator = sigma2 + pooled;
         out.push(value / denominator.powf(config.alpha));
     }
     values.copy_from_slice(&out);
