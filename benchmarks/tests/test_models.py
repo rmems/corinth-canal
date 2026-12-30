@@ -23,7 +23,6 @@ from benchmarks.models import (
     LlamaCppAdapter,
     MockModelAdapter,
     VllmAdapter,
-    _backend_from_artifact,
     _backend_from_runtime,
     _hf_trust_remote_code,
     _validate_generation,
@@ -71,25 +70,19 @@ def _is_explicit_runtime_value(value: Any) -> bool:
 
 
 def _standalone_field_backend(field: str, value: Any) -> str | None:
-    """Backend a lone ``field`` resolves to, or None when it has no default.
-
-    Returns None only for a documented value that cannot resolve alone
-    (``custom_artifact``, ``sglang``): their standalone failure is a specific
-    error, not a silent override. An unrecognised value raises AssertionError
-    instead — its standalone failure is the generic "cannot detect inference
-    backend" error, which must not be skipped the way custom_artifact's is,
-    or a typo like ``format="safetensor"`` escapes when ``loader_hint``
-    resolves the entry.
-    """
-    alone = {"model_id_or_local_path": "org/model", field: value}
+    """Resolve one hint in isolation. Only documented errors count as recognized values."""
     try:
-        return detect_backend(alone)
+        return detect_backend({field: value})
     except ValueError as error:
-        if "cannot detect inference backend" in str(error):
-            raise AssertionError(
-                f"{field}={value!r} matches no known runtime or artifact format"
-            ) from error
-        return None
+        normalized = _normalized_value(value)
+        message = str(error)
+        if (
+            (normalized == "custom_artifact" or normalized in _KNOWN_UNSUPPORTED_RUNTIMES)
+            and message.startswith(f"{field} {normalized!r}")
+            and "runtime_format" in message
+        ):
+            return None
+        raise AssertionError(f"Invalid {field}={value!r}: {error}") from error
 
 
 class BackendDetectionTests(unittest.TestCase):
@@ -540,33 +533,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ADAPTER_CONFIGS = _REPO_ROOT / "configs" / "model_adapter_configs.toml"
 _KNOWN_BACKENDS = {"llama.cpp", "vllm", "huggingface", "mock"}
 
-# Value domains documented in the header of configs/model_adapter_configs.toml:
-#   format       "gguf" | "safetensors" | "custom_artifact"
-#   loader_hint  "gguf" | "safetensors" | "vllm" | "sglang"
-# Hint fields without a documented per-field domain accept any value the
-# detection tables in benchmarks.models recognise.
-_DOCUMENTED_FIELD_VALUES: dict[str, frozenset[str]] = {
-    "format": frozenset({"gguf", "safetensors", "custom_artifact"}),
-    "loader_hint": frozenset({"gguf", "safetensors", "vllm", "sglang"}),
+# Expected standalone backends for the fields documented in model_adapter_configs.toml.
+_DOCUMENTED_BACKENDS: dict[str, dict[str, str | None]] = {
+    "format": {"gguf": "llama.cpp", "safetensors": "vllm", "custom_artifact": None},
+    "loader_hint": {"gguf": "llama.cpp", "safetensors": "vllm", "vllm": "vllm", "sglang": None},
 }
-
-
-def _recognized_hint_value(value: Any) -> bool:
-    """True when detect_backend's own rules recognise ``value`` as a hint.
-
-    Mirrors the per-field classification in detect_backend: deferred
-    ``custom_artifact``, known-unsupported runtimes, explicit runtime names,
-    and artifact formats via _backend_from_artifact, which accepts the exact
-    table values plus the ``safetensors`` prefix rule, so variants like
-    ``safetensors-fp16`` count. The ``.gguf``/``.safetensors`` suffix checks
-    apply only to a model path, so a hint like ``weights.gguf`` is not recognised.
-    """
-    normalized = _normalized_value(value)
-    if normalized == "custom_artifact" or normalized in _KNOWN_UNSUPPORTED_RUNTIMES:
-        return True
-    if normalized not in _FORMAT_NAMES_IN_RUNTIME_TABLE and _backend_from_runtime(normalized):
-        return True
-    return _backend_from_artifact(normalized) is not None
 
 
 class ModelAdapterConfigDetectionTest(unittest.TestCase):
@@ -613,15 +584,12 @@ class ModelAdapterConfigDetectionTest(unittest.TestCase):
         # Artifact formats only supply a default backend; an explicit runtime
         # (e.g. loader_hint="vllm" with format="gguf") decides instead, so the
         # expected backend is computed with detect_backend's precedence.
-        artifact_defaults = {"gguf": "llama.cpp", "safetensors": "vllm"}
+        defaults = _DOCUMENTED_BACKENDS["format"]
         for entry in self.entries:
-            explicit = _explicit_runtime_backend(entry)
-            if explicit is not None:
-                expected_backend = explicit
-            else:
-                if entry.get("format") not in artifact_defaults:
-                    continue
-                expected_backend = artifact_defaults[entry["format"]]
+            declared_format = _normalized_value(entry.get("format", ""))
+            expected_backend = _explicit_runtime_backend(entry) or defaults.get(declared_format)
+            if expected_backend is None:
+                continue
             with self.subTest(model_family=entry.get("model_family")):
                 # No skip for loader_hint != format: a conflicting hint now
                 # raises, so it fails here instead of changing the runtime.
@@ -675,20 +643,16 @@ class ModelAdapterConfigDetectionTest(unittest.TestCase):
                 if field not in entry:
                     continue
                 value = _normalized_value(entry[field])
-                allowed = _DOCUMENTED_FIELD_VALUES.get(field)
+                allowed = _DOCUMENTED_BACKENDS.get(field)
                 with self.subTest(model_family=family, field=field, value=value):
                     if allowed is not None:
                         self.assertIn(value, allowed)
                     else:
-                        self.assertTrue(
-                            _recognized_hint_value(entry[field]),
-                            f"{field}={value!r} matches no runtime or artifact format "
-                            "detect_backend recognises",
-                        )
+                        _standalone_field_backend(field, entry[field])
             if _RUNTIME_OVERRIDE_FIELD in entry:
                 value = _normalized_value(entry[_RUNTIME_OVERRIDE_FIELD])
                 with self.subTest(model_family=family, field=_RUNTIME_OVERRIDE_FIELD, value=value):
-                    self.assertIn(value, set(_EXPLICIT_RUNTIMES))
+                    self.assertIn(value, _EXPLICIT_RUNTIMES)
 
     def test_unknown_format_is_flagged_when_loader_hint_resolves(self):
         # Regression for the #246 review: format="safetensor" is a typo, but
@@ -715,50 +679,21 @@ class ModelAdapterConfigDetectionTest(unittest.TestCase):
             "checkpoint_format": "safetensors-fp16",
             "loader_hint": "vllm",
         }
-        self.assertTrue(_recognized_hint_value(entry["checkpoint_format"]))
         self.assertEqual(detect_backend(entry), "vllm")
-        # loader_hint="vllm" alone would give vllm, so also pin the
-        # standalone recognition of the prefixed format (review on #246).
-        self.assertEqual(
-            detect_backend(
-                {"model_id_or_local_path": "org/model", "checkpoint_format": "safetensors-fp16"}
-            ),
-            "vllm",
-        )
         self.assertEqual(_standalone_field_backend("checkpoint_format", "safetensors-fp16"), "vllm")
-
-        self.assertFalse(_recognized_hint_value("safetensorz"))
         with self.assertRaises(AssertionError):
             _standalone_field_backend("checkpoint_format", "safetensorz")
 
     def test_documented_value_domain_resolves_or_fails_specifically(self):
-        # The header of model_adapter_configs.toml documents these domains:
-        #   format       "gguf" | "safetensors" | "custom_artifact"
-        #   loader_hint  "gguf" | "safetensors" | "vllm" | "sglang"
-        resolves = {
-            ("format", "gguf"): "llama.cpp",
-            ("format", "safetensors"): "vllm",
-            ("loader_hint", "gguf"): "llama.cpp",
-            ("loader_hint", "safetensors"): "vllm",
-            ("loader_hint", "vllm"): "vllm",
-        }
-        for (field, value), backend in resolves.items():
-            with self.subTest(field=field, value=value):
-                entry = {"model_id_or_local_path": "org/model", field: value}
-                self.assertEqual(detect_backend(entry), backend)
-        for field, value in (("format", "custom_artifact"), ("loader_hint", "sglang")):
-            with self.subTest(field=field, value=value):
-                entry = {"model_id_or_local_path": "org/model", field: value}
-                with self.assertRaises(ValueError) as ctx:
-                    detect_backend(entry)
-                message = str(ctx.exception)
-                # A prefix, not a substring: "format " also occurs inside the
-                # "runtime_format " remedy text every one of these errors has.
-                self.assertTrue(
-                    message.startswith(f"{field} {value!r}"),
-                    f"error does not attribute {value!r} to {field}: {message}",
-                )
-                self.assertIn("runtime_format", message)
+        for field, cases in _DOCUMENTED_BACKENDS.items():
+            for value, expected in cases.items():
+                with self.subTest(field=field, value=value):
+                    if expected is None:
+                        message = rf"^{field} {value!r}.*runtime_format"
+                        with self.assertRaisesRegex(ValueError, message):
+                            detect_backend({field: value})
+                    else:
+                        self.assertEqual(detect_backend({field: value}), expected)
 
 
 class LlamaCppLoadedStateChecksTest(unittest.TestCase):
