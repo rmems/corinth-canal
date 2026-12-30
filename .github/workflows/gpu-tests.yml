@@ -1,11 +1,14 @@
 name: GPU CUDA Build Validation (13.3 + sm_120)
 on:
-  pull_request:
-    branches:
-      - '**'
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: 'Run CUDA on the self-hosted runner. Enter the full reviewed main commit SHA.'
+        required: true
+        type: string
 
 concurrency:
-  group: gpu-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: corinth-manual-cuda
   cancel-in-progress: false
 
 # SECURITY: Restrict top-level permissions to read-only.
@@ -16,18 +19,17 @@ jobs:
   gpu-tests:
     runs-on: [self-hosted, Linux, X64, cuda-13.3, sm_120, gpu]
     name: GPU CUDA Build Validation
-    # SECURITY: Fork guard — prevent fork PRs from running on self-hosted runners.
-    # Without this, an attacker could fork the repo, modify workflow steps,
-    # open a PR, and execute arbitrary code on our GPU hardware.
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    permissions:
-      contents: read
-      issues: write
-      pull-requests: write
-    
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'rmems/corinth-canal' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.reviewed_sha == github.sha
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install Rust
@@ -104,18 +106,7 @@ jobs:
             echo "nvidia-smi unavailable; device-dependent tests will self-skip"
           cargo test --all-targets --features cuda --locked
 
-      - name: PR Comment on Success/Failure
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - name: Summarize CUDA validation
         if: always()
-        with:
-          script: |
-            const status = '${{ job.status }}';
-            const emoji = status === 'success' ? '✅' : '❌';
-            const title = status === 'success' ? 'GPU CUDA Build Validation Passed' : 'GPU CUDA Build Validation Failed';
-            
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `${emoji} **${title}**\n\nRunner: ShipOfTheseus (RTX 5080)\nValidation: CUDA lib-test compile + example compile in Ubuntu 22.04 / CUDA 13.3 toolchain\nCUDA: 13.3+ (sm_120)\n[View logs](${context.payload.repository.html_url}/actions/runs/${context.runId})`
-            });
+        run: |
+          printf 'CUDA validation on %s - %s\n' "$GITHUB_SHA" "${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"

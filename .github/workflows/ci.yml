@@ -8,16 +8,23 @@ on:
       - main
   schedule:
     - cron: '0 0 * * *'  # Run daily at midnight
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: 'Run CPU Heavy on the self-hosted runner. Enter the full reviewed main commit SHA.'
+        required: true
+        type: string
 
 concurrency:
-  group: ci-cpu-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-cpu-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
   
 jobs:
   cpu-tests-github:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     name: CPU Tests (GitHub hosted)
     timeout-minutes: 20
@@ -134,13 +141,12 @@ jobs:
 
   cpu-tests-ryzen:
     name: CPU Heavy (Self-hosted)
-    needs: cpu-tests-github
-    # SECURITY: Fork guard — prevent fork PRs from running on self-hosted runners.
-    # Without this, an attacker could fork the repo, open a PR, and execute
-    # arbitrary code on our self-hosted hardware.
     if: >-
-      always() && !cancelled() &&
-      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'rmems/corinth-canal' &&
+      github.event.repository.default_branch == 'main' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.reviewed_sha == github.sha
     # Any online self-hosted X64 runner registered to this repo can take this
     # job: ShipOfTheseus (Fedora, Ryzen) or DESKTOP-4E1V5HV (Windows). Labels
     # are AND-matched, so only labels both runners carry are listed here;
@@ -174,6 +180,7 @@ jobs:
           >>"%GITHUB_ENV%" echo GIT_CONFIG_VALUE_0=false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
