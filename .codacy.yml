@@ -16,6 +16,9 @@ exclude_paths:
   - "src/moe/gguf/**"
   # Family/format mapping + ST router probe tables (GH#118); grows with model lineup
   - "src/moe/adapter.rs"
+  - "src/moe/adapter/family.rs"
+  - "src/moe/adapter/gguf.rs"
+  - "src/moe/adapter/safetensors.rs"
   - "src/moe/safetensors/**"
   - "src/moe/tests.rs"
   - "src/moe/mod.rs"
