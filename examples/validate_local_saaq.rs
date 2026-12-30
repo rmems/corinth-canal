@@ -16,7 +16,10 @@
 
 #[path = "support/matrix_cli.rs"]
 mod matrix_cli;
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "Only the CSV reader is needed here. Calibration uses the replay helpers."
+)]
 #[path = "support/telemetry_csv.rs"]
 mod telemetry_csv;
 

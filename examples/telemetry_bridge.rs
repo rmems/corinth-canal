@@ -20,13 +20,11 @@ fn main() -> corinth_canal::Result<()> {
 
 fn run(observer: &CommandObserver) -> corinth_canal::Result<()> {
     let run_cfg = RunConfig::from_env();
-    let mut safe = SafeDiagnosticData::default().with_telemetry_source("synthetic");
-    if let Some(model_slug) = observability::checkpoint_slug(&run_cfg.checkpoint_path) {
-        safe = safe.with_model_slug(&model_slug);
-        observer.annotate(safe);
-    } else {
-        observer.annotate(safe);
-    }
+    observer.annotate(SafeDiagnosticData {
+        model_slug: run_cfg.checkpoint_slug.as_deref(),
+        telemetry_source: Some("synthetic"),
+        ..Default::default()
+    });
     let routing_mode = run_cfg
         .routing_mode_override
         .unwrap_or(RoutingMode::SpikingSim);
@@ -34,7 +32,7 @@ fn run(observer: &CommandObserver) -> corinth_canal::Result<()> {
         .projection_mode_override
         .unwrap_or(corinth_canal::projector::ProjectionMode::SpikingTernary);
 
-    let mut cfg = default_spiking_model_config(run_cfg.checkpoint_path.clone(), 20);
+    let mut cfg = default_spiking_model_config(run_cfg.checkpoint_path, 20);
     cfg.routing_mode = routing_mode;
     cfg.projection_mode = projection_mode;
 
@@ -59,12 +57,12 @@ fn run(observer: &CommandObserver) -> corinth_canal::Result<()> {
 
         let output = model.forward(&snap)?;
         let mean_embed = output.embedding.iter().sum::<f32>() / EMBEDDING_DIM as f32;
-        let target = vec![mean_embed * 0.9; EMBEDDING_DIM];
+        let target = mean_embed * 0.9;
         let loss = output
             .embedding
             .iter()
-            .zip(target.iter())
-            .map(|(hidden, expected)| (hidden - expected).powi(2))
+            .take(EMBEDDING_DIM)
+            .map(|hidden| (hidden - target).powi(2))
             .sum::<f32>()
             / EMBEDDING_DIM as f32;
         total_loss += loss;

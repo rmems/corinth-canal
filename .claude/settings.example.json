@@ -21,7 +21,7 @@
       "Bash(cargo check:*)",
       "Bash(cargo test:*)",
       "Bash(cargo fmt --all -- --check)",
-      "Bash(cargo clippy --all-targets --no-default-features -- -D warnings -A dead_code)",
+      "Bash(cargo clippy --all-targets --no-default-features --locked -- -D warnings)",
       "Bash(cargo tree:*)",
       "Bash(cargo metadata:*)",
       "Bash(just --list)",

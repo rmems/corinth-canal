@@ -18,6 +18,8 @@
 //! No SAAQ ticks, no GPU bring-up, no campaign side effects.
 
 mod support;
+#[path = "support/synapse_diag.rs"]
+mod synapse_diag;
 
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -27,11 +29,11 @@ use serde::Serialize;
 use corinth_canal::ModelFamily;
 use corinth_canal::moe::{GpuSynapseTensorDescriptor, Router, RoutingMode};
 use support::RunConfig;
-use support::synapse_diag::synapse_diag_result;
 use support::{
     ValidationModelSpec,
     observability::{self, CommandObserver, SafeDiagnosticData},
 };
+use synapse_diag::{synapse_diag_result, synapse_diag_strict_from_env};
 
 #[derive(Debug, Serialize)]
 struct SynapseDiagnosticRow {
@@ -169,7 +171,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run(observer: &CommandObserver) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = RunConfig::from_env();
-    observer.annotate(SafeDiagnosticData::default().with_validation_status("probing"));
+    let strict = synapse_diag_strict_from_env();
+    observer.annotate(SafeDiagnosticData {
+        validation_status: Some("probing"),
+        ..Default::default()
+    });
 
     fs::create_dir_all(&cfg.output_root)?;
 
@@ -196,7 +202,7 @@ fn run(observer: &CommandObserver) -> Result<(), Box<dyn std::error::Error>> {
     writer.flush()?;
 
     let failed = report.iter().filter(|row| row.error.is_some()).count();
-    match synapse_diag_result(cfg.validation_models.len(), failed, cfg.synapse_diag_strict) {
+    match synapse_diag_result(cfg.validation_models.len(), failed, strict) {
         Ok(None) => {
             println!("ok: wrote {}", json_path.display());
             Ok(())

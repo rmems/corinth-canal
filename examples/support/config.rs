@@ -18,14 +18,12 @@ use corinth_canal::{ModelFamily, SaaqUpdateRule, moe::RoutingMode, projector::Pr
 
 use super::lineup::{SafetensorsModelEntry, load_gguf_lineup};
 use super::{
-    ResolvedTelemetry, TelemetrySource, ValidationModelSpec, cloud_execution_guard,
-    cloud_lineup_path_from_env, default_spiking_model_config, discover_validation_models, env_flag,
-    input_drive_gain_from_env, load_cloud_lineup, load_safetensors_lineup,
-    model_family_override_from_env, parse_routing_mode, pooled_prompt_embedding_from_ollama,
-    projection_mode_override_from_env, prompt_embedding_for_validation, prompt_profile_slug,
+    ResolvedTelemetry, ValidationModelSpec, cloud_execution_guard, cloud_lineup_path_from_env,
+    discover_validation_models, env_flag, load_cloud_lineup, load_safetensors_lineup,
+    model_family_override_from_env, projection_mode_override_from_env, prompt_profile_slug,
     prompt_text_for_profile, repeat_count_from_env, resolve_telemetry_source,
     routing_mode_override_from_env, saaq_update_rule_from_env, safetensors_lineup_path_from_env,
-    telemetry_snapshot_for_tick, ticks_from_env,
+    ticks_from_env,
 };
 
 /// Default output root for per-run artifacts when `VALIDATION_OUTPUT_ROOT`
@@ -39,11 +37,11 @@ pub const DEFAULT_TICKS: usize = 512;
 /// Aggregated env-driven configuration for an example binary run.
 ///
 /// Every field is populated by `RunConfig::from_env()` in one pass. Binaries
-/// should not read `std::env` directly. Each example binary reads only a
-/// subset of these fields at runtime. We keep every field "read" (for the
-/// dead_code lint) via explicit references inside from_env's dead-code guard
-/// block so that *no* #[allow(dead_code)] is needed on the struct or anywhere
-/// in support.
+/// read only the fields relevant to their command.
+#[expect(
+    dead_code,
+    reason = "Each example reads a different subset of the shared run configuration"
+)]
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub prompt_profile: String,
@@ -56,6 +54,7 @@ pub struct RunConfig {
     pub saaq_rule: SaaqUpdateRule,
     pub validation_models: Vec<ValidationModelSpec>,
     pub checkpoint_path: String,
+    pub checkpoint_slug: Option<String>,
     pub routing_mode_override: Option<RoutingMode>,
     /// `PROJECTION_MODE` env override. When set, wins over the
     /// `SpikingTernary` default in `default_spiking_model_config`.
@@ -79,10 +78,6 @@ pub struct RunConfig {
     /// How many of those entries resolved on disk. A gap versus
     /// `lineup_declared_count` means skip-and-continue dropped models.
     pub lineup_resolved_count: Option<usize>,
-    /// When `true`, `synapse_diagnostic` exits non-zero if any probe row
-    /// recorded an error. An empty resolved-model list is always fatal.
-    /// Default `false` so exploratory probing stays non-fatal.
-    pub synapse_diag_strict: bool,
 }
 
 impl RunConfig {
@@ -108,8 +103,8 @@ impl RunConfig {
             &checkpoint_path,
             lineup_strict,
         );
-        let run_config = Self {
-            prompt_profile: prompt_profile.clone(),
+        Self {
+            prompt_profile,
             prompt_text,
             ticks: ticks_from_env(DEFAULT_TICKS),
             repeat_count: repeat_count_from_env(),
@@ -118,6 +113,8 @@ impl RunConfig {
             model_family_override: model_family_override_from_env(),
             saaq_rule: saaq_update_rule_from_env(),
             validation_models: resolved_models.models,
+            checkpoint_slug: (!checkpoint_path.trim().is_empty())
+                .then(|| super::slug_from_path(checkpoint_path.trim())),
             checkpoint_path,
             routing_mode_override: routing_mode_override_from_env(),
             projection_mode_override: projection_mode_override_from_env(),
@@ -126,68 +123,7 @@ impl RunConfig {
             strict_wraparound: strict_wraparound_from_env(),
             lineup_declared_count: resolved_models.lineup_declared_count,
             lineup_resolved_count: resolved_models.lineup_resolved_count,
-            synapse_diag_strict: super::synapse_diag::synapse_diag_strict_from_env(),
-        };
-
-        // NO DEAD CODE POLICY: Every cuda example binary compiles its own copy of the
-        // support module tree. Only a subset of items/fields are exercised at runtime
-        // by any given binary (e.g. the SAAQ-specific embedding + tick snapshot +
-        // drive gain helpers are only called from saaq_latent_calibration; light
-        // binaries like gpu_smoke_test only read .checkpoint_path from RunConfig).
-        // We deliberately *read* every field and *name* the occasionally-used fns
-        // here (inside a compile-time `if false` so zero cost/side-effects) from a
-        // function that is *always* called (from_env) in every binary. This makes
-        // the compiler consider them "used" for dead_code purposes in *all* binaries
-        // without any #[allow(dead_code)] or #[allow(unused_imports)].
-        if false {
-            let _ = &run_config.prompt_profile;
-            let _ = run_config.prompt_text;
-            let _ = run_config.ticks;
-            let _ = run_config.repeat_count;
-            let _ = &run_config.telemetry.source;
-            let _ = &run_config.telemetry.source_label;
-            let _ = &run_config.telemetry.csv_path;
-            let _ = &run_config.telemetry.rows;
-            let _ = run_config.telemetry.row_count();
-            let _ = &run_config.output_root;
-            let _ = &run_config.model_family_override;
-            let _ = &run_config.saaq_rule;
-            for m in &run_config.validation_models {
-                let _ = &m.slug;
-                let _ = &m.family;
-                let _ = &m.path;
-                let _ = &m.routing_mode;
-            }
-            let _ = &run_config.checkpoint_path;
-            let _ = &run_config.routing_mode_override;
-            let _ = &run_config.projection_mode_override;
-            let _ = &run_config.run_tag;
-            let _ = run_config.strict_repeat_check;
-            let _ = run_config.strict_wraparound;
-            let _ = run_config.lineup_declared_count;
-            let _ = run_config.lineup_resolved_count;
-            let _ = parse_routing_mode("");
-            let _ = run_config.synapse_diag_strict;
-            let _ = super::synapse_diag::synapse_diag_result(0, 0, false);
-
-            // Reference the SAAQ-only helpers (and their private callees via the call graph).
-            let _ = prompt_embedding_for_validation("", 0);
-            let _ = pooled_prompt_embedding_from_ollama("", 0); // reachable from above in its body
-            let _ = input_drive_gain_from_env();
-            let dummy = ResolvedTelemetry {
-                source: TelemetrySource::Synthetic,
-                source_label: String::new(),
-                csv_path: None,
-                rows: None,
-                rows_skipped: None,
-            };
-            let _ = telemetry_snapshot_for_tick(0, &dummy);
-            let _ = default_spiking_model_config("".into(), 0);
-            // The low-level embedding helpers (resample, normalize, synthetic_text_embedding,
-            // fnv1a64, env_f32) are reached from prompt_embedding_for_validation's (and pooled's) body.
         }
-
-        run_config
     }
 }
 

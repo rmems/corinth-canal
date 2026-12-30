@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Include the CLI so its replay loader's own tests also run in CPU-only builds.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "The harness calls run directly without the process entry point"
+)]
 #[path = "../examples/validate_local_saaq.rs"]
 mod validator;
 

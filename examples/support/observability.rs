@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-#![allow(dead_code)]
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 #[cfg(test)]
 use std::ffi::OsString;
-use std::path::Path;
 use std::process::Command;
 use std::sync::{Once, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
@@ -32,37 +30,13 @@ pub struct SafeDiagnosticData<'a> {
     pub telemetry_source: Option<&'a str>,
     pub validation_status: Option<&'a str>,
     pub error_category: Option<&'a str>,
-    pub prompt_profile: Option<&'a str>,
-    pub saaq_rule: Option<&'a str>,
-}
-
-impl<'a> SafeDiagnosticData<'a> {
-    pub fn with_model_slug(mut self, model_slug: &'a str) -> Self {
-        self.model_slug = Some(model_slug);
-        self
-    }
-
-    pub fn with_telemetry_source(mut self, telemetry_source: &'a str) -> Self {
-        self.telemetry_source = Some(telemetry_source);
-        self
-    }
-
-    pub fn with_validation_status(mut self, validation_status: &'a str) -> Self {
-        self.validation_status = Some(validation_status);
-        self
-    }
-
-    pub fn with_error_category(mut self, error_category: &'a str) -> Self {
-        self.error_category = Some(error_category);
-        self
-    }
 }
 
 pub struct CommandObserver {
     command: &'static str,
     run_id: String,
     git_sha: String,
-    started: Instant,
+
     safe_data: RefCell<OwnedDiagnosticData>,
     span: RefCell<Option<SdkSpan>>,
 }
@@ -80,8 +54,6 @@ struct OwnedDiagnosticData {
     telemetry_source: Option<String>,
     validation_status: Option<String>,
     error_category: Option<String>,
-    prompt_profile: Option<String>,
-    saaq_rule: Option<String>,
 }
 
 impl OwnedDiagnosticData {
@@ -98,12 +70,6 @@ impl OwnedDiagnosticData {
         if let Some(error_category) = data.error_category {
             self.error_category = Some(error_category.to_owned());
         }
-        if let Some(prompt_profile) = data.prompt_profile {
-            self.prompt_profile = Some(prompt_profile.to_owned());
-        }
-        if let Some(saaq_rule) = data.saaq_rule {
-            self.saaq_rule = Some(saaq_rule.to_owned());
-        }
     }
 
     fn with_status(mut self, validation_status: &str, error_category: &str) -> Self {
@@ -118,13 +84,11 @@ impl OwnedDiagnosticData {
             telemetry_source: self.telemetry_source.as_deref(),
             validation_status: self.validation_status.as_deref(),
             error_category: self.error_category.as_deref(),
-            prompt_profile: self.prompt_profile.as_deref(),
-            saaq_rule: self.saaq_rule.as_deref(),
         }
     }
 }
 
-pub fn init_tracing() {
+fn init_tracing() {
     INIT.call_once(|| {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
         let json_tracing = std::env::var("AGENTOS_JSON_TRACING").as_deref() == Ok("1");
@@ -205,7 +169,7 @@ fn init_opentelemetry_provider() {
 
 /// Flush any pending OpenTelemetry spans without shutting down the global
 /// provider. Safe to call when OTel was never initialized; it becomes a no-op.
-pub fn flush_opentelemetry() {
+fn flush_opentelemetry() {
     if let Some(provider) = OTEL_PROVIDER.get() {
         let _ = provider.force_flush();
     }
@@ -220,7 +184,7 @@ pub fn start_command(command: &'static str) -> CommandObserver {
         command,
         run_id,
         git_sha,
-        started: Instant::now(),
+
         safe_data: RefCell::new(OwnedDiagnosticData::default()),
         span: RefCell::new(span),
     };
@@ -298,7 +262,7 @@ pub fn init_sentry(command: &'static str) -> Option<ClientInitGuard> {
 /// space. Scanning past whitespace would swallow arbitrary surrounding message
 /// text, which is worse than the partial redaction — the leading directories,
 /// which are the identifying part, are still removed.
-pub fn redact_absolute_paths(text: &str) -> String {
+fn redact_absolute_paths(text: &str) -> String {
     // A token ends at any of these. `:` `,` `=` `;` `<` `>` `{` `}` are
     // included so the terminator set matches the token-start set: without them
     // a trailing colon was swallowed into the stem (`<path:model.gguf:>`) and
@@ -455,7 +419,7 @@ fn redact_event(mut event: sentry::protocol::Event<'static>) -> sentry::protocol
     event
 }
 
-pub fn annotate_scope(
+fn annotate_scope(
     command: &'static str,
     run_id: &str,
     git_sha: &str,
@@ -470,7 +434,7 @@ pub fn annotate_scope(
     });
 }
 
-pub fn capture_scoped_error(
+fn capture_scoped_error(
     command: &'static str,
     run_id: &str,
     data: SafeDiagnosticData<'_>,
@@ -491,23 +455,7 @@ pub fn capture_scoped_error(
     );
 }
 
-pub fn checkpoint_slug(path: &str) -> Option<String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    Some(
-        Path::new(trimmed)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("gguf_model")
-            .replace(['.', '-', ' '], "_")
-            .to_ascii_lowercase(),
-    )
-}
-
-pub fn run_id() -> String {
+fn run_id() -> String {
     static RUN_ID: OnceLock<String> = OnceLock::new();
 
     RUN_ID
@@ -597,14 +545,6 @@ fn resolve_sentry_release(git_sha: &str) -> String {
 }
 
 impl CommandObserver {
-    pub fn run_id(&self) -> &str {
-        &self.run_id
-    }
-
-    pub fn git_sha(&self) -> &str {
-        &self.git_sha
-    }
-
     pub fn annotate(&self, data: SafeDiagnosticData<'_>) {
         let snapshot = {
             let mut safe_data = self.safe_data.borrow_mut();
@@ -732,16 +672,9 @@ fn apply_scope(
     } else {
         scope.remove_tag("error_category");
     }
-    if let Some(prompt_profile) = data.prompt_profile {
-        scope.set_tag("prompt_profile", prompt_profile);
-    } else {
-        scope.remove_tag("prompt_profile");
-    }
-    if let Some(saaq_rule) = data.saaq_rule {
-        scope.set_tag("saaq_rule", saaq_rule);
-    } else {
-        scope.remove_tag("saaq_rule");
-    }
+    // Clear stale tags even when this command has no prompt context.
+    scope.remove_tag("prompt_profile");
+    scope.remove_tag("saaq_rule");
     scope.set_extra("run_id", json!(run_id));
 }
 
@@ -756,7 +689,6 @@ fn is_terminal_failure_status(status: &str) -> bool {
 pub fn error_category(status: Option<&str>, error: Option<&str>) -> &'static str {
     match status.unwrap_or_default() {
         "completed" => "none",
-        "prompt_embedding_failed" => "config_error",
         // Model::new() and router-load failures both stem from checkpoint
         // / runtime configuration problems (missing GGUF metadata, bad
         // family override, unreachable path). Map them deterministically
@@ -804,7 +736,7 @@ mod tests {
         }
 
         let value = match std::env::var("OBSERVABILITY_PROBE_MODE").ok().as_deref() {
-            Some("run_id") => run_id(),
+            Some("run_id") => start_command("probe").run_id,
             Some("git_sha") => git_sha(),
             Some("sentry_enabled") => init_sentry("test_command").is_some().to_string(),
             other => panic!("unknown probe mode: {other:?}"),
@@ -839,6 +771,7 @@ mod tests {
             .arg(SUBPROCESS_PROBE_ARG)
             .env_remove("AGENTOS_RUN_ID")
             .env_remove("AGENTOS_GIT_SHA")
+            .env_remove("NR_INSERT_KEY")
             .env_remove("SENTRY_DSN")
             .env_remove("SENTRY_RELEASE")
             .env_remove("SENTRY_ENVIRONMENT")
@@ -896,7 +829,7 @@ mod tests {
             command: "test",
             run_id: "run".to_owned(),
             git_sha: "sha".to_owned(),
-            started: Instant::now(),
+
             safe_data: RefCell::new(OwnedDiagnosticData::default()),
             span: RefCell::new(None),
         }
@@ -905,9 +838,10 @@ mod tests {
     #[test]
     fn finish_preserves_specific_status_annotated_during_the_run() {
         let observer = test_observer();
-        observer.annotate(
-            SafeDiagnosticData::default().with_validation_status("projection_mode_unsupported"),
-        );
+        observer.annotate(SafeDiagnosticData {
+            validation_status: Some("projection_mode_unsupported"),
+            ..Default::default()
+        });
         let result: Result<(), Box<dyn std::error::Error>> = Err("boom".into());
         observer.finish(&result, SafeDiagnosticData::default());
         let data = observer.safe_data.borrow();
@@ -923,7 +857,10 @@ mod tests {
         // synapse_diagnostic annotates "probing" at the start of a run; a
         // failed probe must still report "failed", not the marker.
         let observer = test_observer();
-        observer.annotate(SafeDiagnosticData::default().with_validation_status("probing"));
+        observer.annotate(SafeDiagnosticData {
+            validation_status: Some("probing"),
+            ..Default::default()
+        });
         let result: Result<(), Box<dyn std::error::Error>> = Err("boom".into());
         observer.finish(&result, SafeDiagnosticData::default());
         assert_eq!(
@@ -940,11 +877,17 @@ mod tests {
     #[test]
     fn finish_explicit_status_is_authoritative() {
         let observer = test_observer();
-        observer.annotate(SafeDiagnosticData::default().with_validation_status("tick_failed"));
+        observer.annotate(SafeDiagnosticData {
+            validation_status: Some("tick_failed"),
+            ..Default::default()
+        });
         let result: Result<(), Box<dyn std::error::Error>> = Err("boom".into());
         observer.finish(
             &result,
-            SafeDiagnosticData::default().with_validation_status("gpu_setup_failed"),
+            SafeDiagnosticData {
+                validation_status: Some("gpu_setup_failed"),
+                ..Default::default()
+            },
         );
         assert_eq!(
             observer.safe_data.borrow().validation_status.as_deref(),
@@ -1037,11 +980,11 @@ mod tests {
     #[test]
     fn owned_diagnostic_data_preserves_prior_context_when_new_data_is_sparse() {
         let mut data = OwnedDiagnosticData::default();
-        data.merge(
-            SafeDiagnosticData::default()
-                .with_model_slug("model_a")
-                .with_telemetry_source("csv"),
-        );
+        data.merge(SafeDiagnosticData {
+            model_slug: Some("model_a"),
+            telemetry_source: Some("csv"),
+            ..Default::default()
+        });
 
         let merged_data = data.clone().with_status("tick_failed", "experiment_error");
         let merged = merged_data.as_safe();

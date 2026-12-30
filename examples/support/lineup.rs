@@ -5,10 +5,6 @@ use corinth_canal::{
     CloudModelSpec, ModelArchitectureClass, ModelFamily, ModelTarget, moe::RoutingMode,
 };
 
-fn parse_family_slug(value: &str) -> Option<ModelFamily> {
-    ModelFamily::from_alias(value)
-}
-
 /// Parse a `CLOUD_LINEUP_CONFIG` file (see `configs/saaq_cloud_lineup.toml`)
 /// and return every entry.
 ///
@@ -64,7 +60,7 @@ pub fn load_cloud_lineup(path: &Path) -> Result<Vec<CloudModelSpec>, Box<dyn std
                 .into());
             }
         };
-        let family = parse_family_slug(&entry.family);
+        let family = ModelFamily::from_alias(&entry.family);
         if family.is_none() && !entry.family.is_empty() {
             eprintln!(
                 "cloud_lineup: unknown family '{}' for slug={}; leaving family inference to probe",
@@ -207,7 +203,7 @@ pub fn load_safetensors_lineup(
             );
             continue;
         }
-        let family = parse_family_slug(&entry.family);
+        let family = ModelFamily::from_alias(&entry.family);
         if family.is_none() && !entry.family.is_empty() {
             eprintln!(
                 "safetensors_lineup: unknown family '{}' for slug={}",
@@ -341,7 +337,7 @@ fn resolve_gguf_lineup_entry(
             reason: "file not found",
         });
     }
-    let parsed_family = parse_family_slug(&family);
+    let parsed_family = ModelFamily::from_alias(&family);
     if parsed_family.is_none() {
         eprintln!(
             "lineup_config: unknown family '{family}' for slug={slug}; leaving family inference to probe",

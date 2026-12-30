@@ -8,40 +8,13 @@ mod support;
 use support::RunConfig;
 use support::default_spiking_model_config;
 use support::observability::{self, CommandObserver, SafeDiagnosticData};
+use support::telemetry_csv::{TELEMETRY_CSV_HEADER, parse_telemetry_row};
 
 use corinth_canal::{
     EMBEDDING_DIM, FUNNEL_HIDDEN_NEURONS, HybridError, TelemetryFunnel, model::Model,
-    telemetry::TelemetrySnapshot,
 };
 
-const EXPECTED_HEADER: &str = "timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w";
 const TELEMETRY_THRESHOLDS: [f32; 4] = [1.0, 5.0, 1.0, 5.0];
-
-fn parse_u64(v: &str) -> Option<u64> {
-    v.parse::<u64>().ok()
-}
-
-fn parse_f32(v: &str) -> Option<f32> {
-    let n = v.parse::<f32>().ok()?;
-    if n.is_finite() { Some(n) } else { None }
-}
-
-fn mean_squared_error(output: &[f32], target: &[f32]) -> f32 {
-    let len = output.len().min(target.len());
-    if len == 0 {
-        return 0.0;
-    }
-    let sum = output
-        .iter()
-        .zip(target.iter())
-        .take(len)
-        .map(|(o, t)| {
-            let d = o - t;
-            d * d
-        })
-        .sum::<f32>();
-    sum / len as f32
-}
 
 fn main() -> corinth_canal::Result<()> {
     let _ = dotenvy::from_filename(".env.local");
@@ -50,7 +23,7 @@ fn main() -> corinth_canal::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!("Usage: cargo run --example csv_replay <telemetry.csv>");
-        eprintln!("CSV format: {EXPECTED_HEADER}");
+        eprintln!("CSV format: {TELEMETRY_CSV_HEADER}");
         std::process::exit(1);
     }
 
@@ -64,17 +37,15 @@ fn main() -> corinth_canal::Result<()> {
 fn run(observer: &CommandObserver, args: &[String]) -> corinth_canal::Result<()> {
     let csv_path = &args[1];
     let run_cfg = RunConfig::from_env();
-    let mut safe = SafeDiagnosticData::default().with_telemetry_source("csv");
-    if let Some(model_slug) = observability::checkpoint_slug(&run_cfg.checkpoint_path) {
-        safe = safe.with_model_slug(&model_slug);
-        observer.annotate(safe);
-    } else {
-        observer.annotate(safe);
-    }
+    observer.annotate(SafeDiagnosticData {
+        model_slug: run_cfg.checkpoint_slug.as_deref(),
+        telemetry_source: Some("csv"),
+        ..Default::default()
+    });
 
-    let cfg = default_spiking_model_config(run_cfg.checkpoint_path.clone(), 20);
-    let mut model = Model::new_with_projector_neurons(cfg.clone(), FUNNEL_HIDDEN_NEURONS)?;
+    let cfg = default_spiking_model_config(run_cfg.checkpoint_path, 20);
     let mut funnel = TelemetryFunnel::new(TELEMETRY_THRESHOLDS, cfg.snn_steps);
+    let mut model = Model::new_with_projector_neurons(cfg, FUNNEL_HIDDEN_NEURONS)?;
     let csv_content = std::fs::read_to_string(csv_path)?;
     let mut lines = csv_content.lines();
     let header = lines
@@ -82,95 +53,58 @@ fn run(observer: &CommandObserver, args: &[String]) -> corinth_canal::Result<()>
         .ok_or_else(|| HybridError::InvalidConfig("empty CSV file".to_owned()))?
         .trim();
     validate_header(header)?;
-    process_rows(&mut model, &mut funnel, lines.map(String::from))?;
-    Ok(())
+    process_rows(&mut model, &mut funnel, lines)
 }
 
 fn validate_header(header: &str) -> corinth_canal::Result<()> {
-    if header != EXPECTED_HEADER {
+    if header != TELEMETRY_CSV_HEADER {
         return Err(HybridError::InvalidConfig(format!(
-            "invalid CSV header: expected '{EXPECTED_HEADER}', got '{header}'"
+            "invalid CSV header: expected '{TELEMETRY_CSV_HEADER}', got '{header}'"
         )));
     }
     Ok(())
 }
 
-fn dummy_snap() -> TelemetrySnapshot {
-    TelemetrySnapshot {
-        timestamp_ms: 0,
-        gpu_temp_c: 0.0,
-        gpu_power_w: 0.0,
-        cpu_tctl_c: 0.0,
-        cpu_package_power_w: 0.0,
-    }
-}
-
-fn process_one_line(
-    model: &mut Model,
-    funnel: &mut TelemetryFunnel,
-    target: &[f32],
-    line: &str,
-    line_number: usize,
-) -> corinth_canal::Result<(bool, usize, usize, f32, TelemetrySnapshot, [i8; 4])> {
-    if line.is_empty() {
-        return Ok((true, 0, 0, 0.0, dummy_snap(), [0; 4]));
-    }
-    let fields: Vec<&str> = line.split(',').collect();
-    if fields.len() != 5 {
-        eprintln!(
-            "Skipping malformed row {}: expected 5 columns, got {}",
-            line_number,
-            fields.len(),
-        );
-        return Ok((true, 0, 0, 0.0, dummy_snap(), [0; 4]));
-    }
-    let snap = match parse_csv_row(fields, line_number) {
-        Some(s) => s,
-        None => {
-            eprintln!(
-                "Skipping malformed row {}: parse/finite check failed",
-                line_number
-            );
-            return Ok((true, 0, 0, 0.0, dummy_snap(), [0; 4]));
-        }
-    };
-    let activity = funnel.encode_snapshot(&snap);
-    let ternary = activity.ternary_events;
-    let output = model.forward_activity(
-        &activity.spike_train,
-        &activity.potentials,
-        &activity.iz_potentials,
-    )?;
-    let input_spikes = activity
-        .input_spike_train
-        .iter()
-        .map(Vec::len)
-        .sum::<usize>();
-    let hidden_spikes = activity.spike_train.iter().map(Vec::len).sum::<usize>();
-    let loss = mean_squared_error(output.embedding.as_slice(), target);
-    Ok((false, input_spikes, hidden_spikes, loss, snap, ternary))
-}
-
 fn process_rows(
     model: &mut Model,
     funnel: &mut TelemetryFunnel,
-    lines: impl Iterator<Item = String>,
+    lines: std::str::Lines<'_>,
 ) -> corinth_canal::Result<()> {
     let mut total_loss = 0.0_f32;
     let mut rows_processed = 0_usize;
     let mut rows_skipped = 0_usize;
     let mut total_input_spikes = 0_usize;
     let mut total_hidden_spikes = 0_usize;
-    let target = vec![0.0_f32; EMBEDDING_DIM];
 
-    for (idx, raw_line) in lines.enumerate() {
-        let line_number = idx + 2;
-        let (skip, input_spikes, hidden_spikes, loss, snap, ternary) =
-            process_one_line(model, funnel, &target, raw_line.trim(), line_number)?;
-        if skip {
+    for (idx, line) in lines.map(str::trim).enumerate() {
+        let Some(snap) = parse_telemetry_row(line) else {
             rows_skipped += 1;
+            if !line.is_empty() {
+                let row = idx + 2;
+                match line.split(',').count() {
+                    5 => eprintln!("Skipping malformed row {row}: parse/finite check failed"),
+                    count => {
+                        eprintln!("Skipping malformed row {row}: expected 5 columns, got {count}")
+                    }
+                }
+            }
             continue;
-        }
+        };
+        let activity = funnel.encode_snapshot(&snap);
+        let output = model.forward_activity(
+            &activity.spike_train,
+            &activity.potentials,
+            &activity.iz_potentials,
+        )?;
+        let input_spikes = activity
+            .input_spike_train
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>();
+        let hidden_spikes = activity.spike_train.iter().map(Vec::len).sum::<usize>();
+        // Replay measures MSE against an all-zero target of EMBEDDING_DIM.
+        let embedding = &output.embedding[..output.embedding.len().min(EMBEDDING_DIM)];
+        let loss = embedding.iter().map(|x| x * x).sum::<f32>() / embedding.len().max(1) as f32;
         total_loss += loss;
         rows_processed += 1;
         total_input_spikes += input_spikes;
@@ -182,7 +116,7 @@ fn process_rows(
                 snap.gpu_temp_c,
                 snap.gpu_power_w,
                 snap.cpu_tctl_c,
-                ternary,
+                activity.ternary_events,
                 input_spikes,
                 hidden_spikes,
                 loss
@@ -198,21 +132,6 @@ fn process_rows(
         model,
     );
     Ok(())
-}
-
-fn parse_csv_row(fields: Vec<&str>, _line_number: usize) -> Option<TelemetrySnapshot> {
-    let timestamp_ms = parse_u64(fields[0])?;
-    let gpu_temp_c = parse_f32(fields[1])?;
-    let gpu_power_w = parse_f32(fields[2])?;
-    let cpu_tctl_c = parse_f32(fields[3])?;
-    let cpu_package_power_w = parse_f32(fields[4])?;
-    Some(TelemetrySnapshot {
-        timestamp_ms,
-        gpu_temp_c,
-        gpu_power_w,
-        cpu_tctl_c,
-        cpu_package_power_w,
-    })
 }
 
 fn print_summary(
