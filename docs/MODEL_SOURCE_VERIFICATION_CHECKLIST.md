@@ -63,7 +63,7 @@ LLM-models-onboarding branch.*
   - Cloud → `configs/saaq_cloud_lineup.toml`
 - [ ] Slug follows directory-safe naming convention.
 - [ ] Family slug matches the GGUF architecture or the closest known family.
-- [ ] `docs/model_lineup.md` updated with the new entry.
+- [ ] Onboarding issue records its [rollout batch and SAAQ scope](model_lineup.md#required-metadata-per-onboarding-issue).
 - [ ] `docs/RUN_PROFILES.md` updated if a new run profile is added.
 
 ## 6. Lightweight validation
