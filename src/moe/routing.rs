@@ -4,8 +4,10 @@
 use super::CheckpointBackend;
 use crate::error::{HybridError, Result};
 use crate::types::EMBEDDING_DIM;
-use cortex_hybrid::{Tensor, tensor::ops::try_matmul};
+use cortex_hybrid::stage::{ReferenceStageParams, StageInput, StageSource};
+use cortex_hybrid::{AnnExecutor, AnnStage, ReferenceExecutor, StageId, StageKind, Tensor};
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 fn gate_error(error: cortex_hybrid::CortexError) -> HybridError {
     HybridError::UnsupportedFormat(format!("routing gate: {error}"))
@@ -88,9 +90,23 @@ fn gate_matrix(
 }
 
 pub(super) fn gate_scores(gate: &Tensor, embedding: Vec<f32>) -> Result<Vec<f32>> {
+    // Cortex 0.2 supports a linear Readout. Expert selection happens downstream.
+    static READOUT: LazyLock<AnnStage> = LazyLock::new(|| AnnStage {
+        id: StageId::new("router.gate").expect("valid static stage ID"),
+        kind: StageKind::Readout,
+        inputs: vec![StageSource::External("embedding".into())],
+    });
+
     let width = embedding.len();
     let row = Tensor::try_from_vec(embedding, &[1, width]).map_err(gate_error)?;
-    let scores = try_matmul(&row, gate).map_err(gate_error)?;
+    // Only the descriptor is shared. Each call borrows this checkpoint's gate.
+    let mut executor = ReferenceExecutor::new().bind(
+        READOUT.id.clone(),
+        ReferenceStageParams::Readout { lm_head: gate },
+    );
+    let scores = executor
+        .execute(&READOUT, &[StageInput::Tensor(&row)])
+        .map_err(gate_error)?;
     Ok(scores.data().to_vec())
 }
 
@@ -189,6 +205,17 @@ mod tests {
             assert_eq!(gate_scores(&gate, vec![2., -1.]).unwrap(), [-1., 0.]);
         }
         assert!(gate_matrix(Cow::Borrowed(&[1.; 5]), &[2, 3], 2, 2).is_err());
+    }
+
+    #[test]
+    fn gate_readout_matches_hand_computed_logits() {
+        let gate = Tensor::try_from_vec(vec![1., 2., 3., 4., -1., 0.5], &[2, 3]).unwrap();
+        // Two times the first row minus the second, before softmax or top-k.
+        assert_eq!(gate_scores(&gate, vec![2., -1.]).unwrap(), [-2., 5., 5.5]);
+        assert!(matches!(
+            gate_scores(&gate, vec![2.]),
+            Err(HybridError::UnsupportedFormat(_))
+        ));
     }
 
     #[test]
