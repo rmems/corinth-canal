@@ -400,10 +400,9 @@ fn test_dense_sim_uses_real_gate_weights() {
     let first = router.forward(&embedding).unwrap();
     let second = router.forward(&embedding).unwrap();
     assert_ne!(second.expert_weights, first.expert_weights);
-    #[cfg(not(feature = "saaq-divisive-normalization"))]
-    assert_ne!(second.hidden, first.hidden);
-    #[cfg(feature = "saaq-divisive-normalization")]
-    assert!(second.hidden.iter().all(|value| value.is_finite()));
+    assert!(first.hidden.iter().all(|&value| value == 0.0));
+    assert_eq!(second.hidden[0], 0.3);
+    assert!(second.hidden[1..].iter().all(|&value| value == 0.0));
     assert_eq!(router.compute_gate_scores(&embedding).unwrap(), scores);
     router.reset_state();
     let replay = router.forward(&embedding).unwrap();
