@@ -13,6 +13,13 @@ fn subprocess_probe() {
 
     let value = match std::env::var("OBSERVABILITY_PROBE_MODE").ok().as_deref() {
         Some("run_id") => start_command("probe").run_id,
+        Some("stable_run_id") => {
+            let first = run_id();
+            // Let the millisecond fallback advance so regenerating the ID fails.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(run_id(), first);
+            first
+        }
         Some("git_sha") => git_sha(),
         Some("sentry_enabled") => init_sentry("test_command").is_some().to_string(),
         other => panic!("unknown probe mode: {other:?}"),
@@ -83,9 +90,7 @@ fn run_id_falls_back_to_corinth_canal_millis() {
 
 #[test]
 fn run_id_is_stable_within_a_process() {
-    let first = run_id();
-    let second = run_id();
-    assert_eq!(first, second);
+    assert!(run_probe("stable_run_id", &[]).starts_with("corinth-canal-"));
 }
 
 #[test]

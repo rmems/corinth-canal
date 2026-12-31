@@ -18,102 +18,67 @@
 /// text, which is worse than the partial redaction — the leading directories,
 /// which are the identifying part, are still removed.
 fn redact_absolute_paths(text: &str) -> String {
-    // A token ends at any of these. `:` `,` `=` `;` `<` `>` `{` `}` are
-    // included so the terminator set matches the token-start set: without them
-    // a trailing colon was swallowed into the stem (`<path:model.gguf:>`) and
-    // comma-adjacent paths merged into one candidate, losing the first
-    // checkpoint's identity.
-    const DELIMITERS: [char; 18] = [
-        ' ', '\t', '\n', '\r', '"', '\'', '(', ')', '[', ']', ':', ',', '=', ';', '<', '>', '{',
-        '}',
-    ];
-
-    fn stem_of(candidate: &str) -> String {
-        // Split on both separators explicitly: `Path::file_stem` uses the
-        // host separator, so on Linux it does not split a Windows path.
-        let last_segment = candidate
-            .rsplit(['/', '\\'])
-            .find(|segment| !segment.is_empty())
-            .unwrap_or(candidate);
-        let stem = last_segment
-            .rsplit_once('.')
-            .map(|(before, _)| before)
-            .filter(|before| !before.is_empty())
-            .unwrap_or(last_segment);
-        format!("<path:{stem}>")
-    }
-
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut idx = 0usize;
-
-    while idx < text.len() {
-        if !text.is_char_boundary(idx) {
-            idx += 1;
-            continue;
+    let mut index = 0;
+    while let Some(ch) = text[index..].chars().next() {
+        let previous = text[..index].chars().next_back();
+        if let Some(path) = absolute_path_at_boundary(&text[index..], previous) {
+            out.push_str("<path:");
+            out.push_str(path_stem(path));
+            out.push('>');
+            index += path.len();
+        } else {
+            out.push(ch);
+            index += ch.len_utf8();
         }
-        let rest = &text[idx..];
-        let ch = rest.chars().next().unwrap_or(' ');
-
-        // Windows drive-letter paths (C:\Users\...). Handled before the POSIX
-        // scan because ':' is a delimiter and would otherwise split them.
-        // The separator must be a backslash and the letter must sit at a token
-        // start: otherwise `https://host/p` matches, reading "s" as the drive
-        // letter. A Windows path written with forward slashes is left alone
-        // rather than risk mangling every URL.
-        let prev_is_boundary = idx == 0
-            || text[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(|prev| DELIMITERS.contains(&prev));
-        // UNC shares (\\\\server\\share\\a.gguf) start with a backslash, so they
-        // match neither the drive-letter test below nor the POSIX one.
-        let unc_path = prev_is_boundary && rest.starts_with("\\\\") && rest.len() > 2;
-        let windows_path = prev_is_boundary
-            && ch.is_ascii_alphabetic()
-            && rest.len() > 3
-            && bytes.get(idx + 1) == Some(&b':')
-            && bytes.get(idx + 2) == Some(&b'\\');
-        if windows_path || unc_path {
-            let end = rest
-                .find(|c| DELIMITERS.contains(&c) && c != ':')
-                .map(|offset| idx + offset)
-                .unwrap_or(text.len());
-            out.push_str(&stem_of(&text[idx..end]));
-            idx = end;
-            continue;
-        }
-
-        // POSIX absolute paths. A '/' only starts a candidate at a token
-        // boundary, and never directly after ':' — that is a URL scheme
-        // ("https://host/path"), not a filesystem path.
-        // A ':' is a token boundary like any other, except immediately before
-        // "//" — that is a URL scheme ("https://host/p"), not a path. Excluding
-        // every post-colon '/' also skipped real paths written tight against a
-        // colon, e.g. "error:/var/lib/x/model.gguf".
-        let previous = text[..idx].chars().next_back();
-        let scheme_separator = previous == Some(':') && rest.starts_with("//");
-        let at_token_start = idx == 0
-            || (previous.is_some_and(|prev| DELIMITERS.contains(&prev)) && !scheme_separator);
-        if ch == '/' && at_token_start {
-            let end = rest
-                .find(|c| DELIMITERS.contains(&c))
-                .map(|offset| idx + offset)
-                .unwrap_or(text.len());
-            let candidate = &text[idx..end];
-            // Two separators minimum, so a bare "/" or "/tmp" is left alone.
-            if candidate.matches('/').count() >= 2 {
-                out.push_str(&stem_of(candidate));
-                idx = end;
-                continue;
-            }
-        }
-
-        out.push(ch);
-        idx += ch.len_utf8();
     }
-
     out
+}
+
+const DELIMITERS: [char; 18] = [
+    ' ', '\t', '\n', '\r', '"', '\'', '(', ')', '[', ']', ':', ',', '=', ';', '<', '>', '{', '}',
+];
+
+fn absolute_path_at_boundary(rest: &str, previous: Option<char>) -> Option<&str> {
+    if previous.is_some_and(|ch| !DELIMITERS.contains(&ch)) {
+        return None;
+    }
+    // Drive-letter and UNC paths may contain a colon.
+    if starts_windows_path(rest) {
+        let end = rest.find(|ch| ch != ':' && DELIMITERS.contains(&ch));
+        return Some(&rest[..end.unwrap_or(rest.len())]);
+    }
+    // Keep URL schemes intact, including when a port follows the host.
+    if !rest.starts_with('/') || (previous == Some(':') && rest.starts_with("//")) {
+        return None;
+    }
+    let end = rest
+        .find(|ch| DELIMITERS.contains(&ch))
+        .unwrap_or(rest.len());
+    let path = &rest[..end];
+    // Leave "/" and single-component paths such as "/tmp" alone.
+    (path.matches('/').count() >= 2).then_some(path)
+}
+
+fn starts_windows_path(rest: &str) -> bool {
+    match rest.as_bytes() {
+        [b'\\', b'\\', _, ..] => true,
+        [drive, b':', b'\\', _, ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
+fn path_stem(path: &str) -> &str {
+    // Recognize both separators regardless of the host OS.
+    let last_segment = path
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path);
+    last_segment
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(last_segment)
 }
 
 /// Redact every string reachable inside a scope-extra value.
@@ -133,52 +98,106 @@ fn redact_value(value: &mut serde_json::Value) {
 /// not covered by redacting the exception value, and it is the single richest
 /// source of absolute paths in a panic event. `filename` is kept: it is the
 /// module-relative path and is what makes a frame readable.
-fn redact_stacktrace(stacktrace: &mut sentry::protocol::Stacktrace) {
-    for frame in &mut stacktrace.frames {
-        if let Some(abs_path) = frame.abs_path.as_mut() {
-            *abs_path = redact_absolute_paths(abs_path);
-        }
-        if let Some(filename) = frame.filename.as_mut() {
-            *filename = redact_absolute_paths(filename);
+fn redact_stacktrace(stacktrace: &mut Option<sentry::protocol::Stacktrace>) {
+    if let Some(stacktrace) = stacktrace {
+        for frame in &mut stacktrace.frames {
+            redact_optional_text(&mut frame.abs_path);
+            redact_optional_text(&mut frame.filename);
         }
     }
 }
 
-/// `before_send` hook: strip absolute paths from everything leaving the process.
+fn redact_optional_text(text: &mut Option<String>) {
+    if let Some(text) = text {
+        *text = redact_absolute_paths(text);
+    }
+}
+
+/// Redact paths before Sentry sends the event.
 pub(super) fn redact_event(
     mut event: sentry::protocol::Event<'static>,
 ) -> sentry::protocol::Event<'static> {
     for exception in &mut event.exception.values {
-        if let Some(value) = exception.value.as_mut() {
-            *value = redact_absolute_paths(value);
-        }
-        if let Some(stacktrace) = exception.stacktrace.as_mut() {
-            redact_stacktrace(stacktrace);
-        }
+        redact_optional_text(&mut exception.value);
+        redact_stacktrace(&mut exception.stacktrace);
     }
-    if let Some(stacktrace) = event.stacktrace.as_mut() {
-        redact_stacktrace(stacktrace);
-    }
+    redact_stacktrace(&mut event.stacktrace);
     for thread in &mut event.threads.values {
-        if let Some(stacktrace) = thread.stacktrace.as_mut() {
-            redact_stacktrace(stacktrace);
-        }
+        redact_stacktrace(&mut thread.stacktrace);
     }
-    if let Some(message) = event.message.as_mut() {
-        *message = redact_absolute_paths(message);
-    }
-    if let Some(logentry) = event.logentry.as_mut() {
+    redact_optional_text(&mut event.message);
+    if let Some(logentry) = &mut event.logentry {
         logentry.message = redact_absolute_paths(&logentry.message);
     }
-    for value in event.extra.values_mut() {
-        redact_value(value);
-    }
+    event.extra.values_mut().for_each(redact_value);
     event
 }
 
 #[cfg(test)]
 mod redaction_tests {
-    use super::redact_absolute_paths;
+    use super::{redact_absolute_paths, redact_event};
+    use sentry::protocol::{Event, Exception, Frame, LogEntry, Stacktrace, Thread};
+    use serde_json::json;
+
+    #[test]
+    fn preserves_unicode_text_and_uses_utf8_path_boundaries() {
+        let text = "警告 {/home/合成/模型.gguf} → フォルダ/入力/相対.txt";
+        assert_eq!(
+            redact_absolute_paths(text),
+            "警告 {<path:模型>} → フォルダ/入力/相対.txt"
+        );
+    }
+
+    #[test]
+    fn redacts_event_messages_stacks_and_nested_extras() {
+        let path = "/synthetic/build/model.gguf";
+        let placeholder = "<path:model>";
+        let stacktrace = Stacktrace {
+            frames: vec![Frame {
+                abs_path: Some(path.into()),
+                filename: Some(r"C:\synthetic\src\weights.rs".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let event = redact_event(Event {
+            message: Some(path.into()),
+            logentry: Some(LogEntry {
+                message: path.into(),
+                ..Default::default()
+            }),
+            exception: vec![Exception {
+                value: Some(path.into()),
+                stacktrace: Some(stacktrace.clone()),
+                ..Default::default()
+            }]
+            .into(),
+            stacktrace: Some(stacktrace.clone()),
+            threads: vec![Thread {
+                stacktrace: Some(stacktrace),
+                ..Default::default()
+            }]
+            .into(),
+            extra: [("details".into(), json!([{"path": path, "count": 12}]))].into(),
+            ..Default::default()
+        });
+
+        assert_eq!(event.message.as_deref(), Some(placeholder));
+        assert_eq!(event.logentry.unwrap().message, placeholder);
+        let exception = &event.exception.values[0];
+        assert_eq!(exception.value.as_deref(), Some(placeholder));
+        for stacktrace in [
+            event.stacktrace.as_ref(),
+            exception.stacktrace.as_ref(),
+            event.threads.values[0].stacktrace.as_ref(),
+        ] {
+            let frame = &stacktrace.unwrap().frames[0];
+            assert_eq!(frame.abs_path.as_deref(), Some(placeholder));
+            assert_eq!(frame.filename.as_deref(), Some("<path:weights>"));
+        }
+        let details = json!([{"path": placeholder, "count": 12}]);
+        assert_eq!(event.extra["details"], details);
+    }
 
     #[test]
     fn strips_absolute_checkpoint_paths_but_keeps_the_stem() {
