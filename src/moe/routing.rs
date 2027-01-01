@@ -13,6 +13,15 @@ fn gate_error(error: cortex_hybrid::CortexError) -> HybridError {
     HybridError::UnsupportedFormat(format!("routing gate: {error}"))
 }
 
+/// Safetensors gates require the exact hidden and expert dimensions in either order.
+pub(super) fn safetensors_gate_shape_matches(
+    dims: &[usize],
+    hidden: usize,
+    experts: usize,
+) -> bool {
+    dims == [hidden, experts] || dims == [experts, hidden]
+}
+
 /// Bind the gate once, on the first non-stub forward. Keep only the active
 /// columns in [hidden, expert] order so each tick does one row × matrix.
 pub(super) fn bind_gate(
@@ -34,8 +43,7 @@ pub(super) fn bind_gate(
                     name: name.to_owned(),
                     path: path.to_owned(),
                 })?;
-            // Unlike GGUF, the Safetensors bridge requires an exact expert count.
-            if dims != [hidden, experts] && dims != [experts, hidden] {
+            if !safetensors_gate_shape_matches(dims, hidden, experts) {
                 return Err(HybridError::UnsupportedFormat(format!(
                     "unsupported safetensors routing tensor orientation {dims:?} for hidden_size={hidden}"
                 )));
