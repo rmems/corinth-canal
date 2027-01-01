@@ -17,8 +17,8 @@
 #                         | nemotron | lfm2_moe | granite_3_1_a800m | moonlight_16b_a3b
 #                         | slim_moe | trinity
 #                 leave blank when no existing corinth-canal family matches
-#   path          absolute path to a .safetensors file, .safetensors.index.json,
-#                 or directory containing safetensors shards
+#   path          absolute checkpoint directory containing config.json and weights.
+#                 Pass individual weights or index files to safetensors_manifest directly.
 #   target        execution target: "local"
 #
 # ── Template entries — replace /absolute/path/to with your local paths ────
@@ -34,7 +34,7 @@ target = "local"
 [[model]]
 slug = "nemotron_3_nano_4b"
 family = "nemotron"
-path = "/absolute/path/to/.models/safetensors/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/model.safetensors"
+path = "/absolute/path/to/.models/safetensors/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"
 target = "local"
 
 # ── lfm2-8b-a1b (Hybrid MoE / Conv-Attention, 4 shards, BF16) ──

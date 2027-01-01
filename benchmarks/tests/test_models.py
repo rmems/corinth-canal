@@ -97,10 +97,12 @@ class BackendDetectionTests(unittest.TestCase):
         self.assertEqual(
             detect_backend({"path": "tiny.gguf", "source_format": "GGUF"}), "llama.cpp"
         )
-        self.assertEqual(detect_backend({"path": "org/model", "source_format": "BF16"}), "vllm")
+        for fmt in ("BF16", "bnb-4bit", "bnb_4bit", "safetensors"):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(detect_backend({"source_format": fmt}), "vllm")
 
     def test_detects_suffixes_on_path_aliases(self) -> None:
-        self.assertEqual(detect_backend({"model_path": "tiny.gguf"}), "llama.cpp")
+        self.assertEqual(detect_backend({"model_path": "tiny.GGUF"}), "llama.cpp")
         self.assertEqual(detect_backend({"artifact_path": "model.safetensors"}), "vllm")
         self.assertEqual(detect_backend({"model_id_or_path": "weights.gguf"}), "llama.cpp")
         self.assertEqual(detect_backend({"model_id_or_local_path": "shard.safetensors"}), "vllm")
@@ -174,35 +176,24 @@ class TrustRemoteCodeTests(unittest.TestCase):
 
 class OptionalBackendTests(unittest.TestCase):
     def test_llama_python_backend_generates_text(self) -> None:
-        class FakeLlama:
-            def __init__(self, **kwargs):
-                self.kwargs = kwargs
-
-            def __call__(self, prompt, **kwargs):
-                return {"choices": [{"text": " real answer"}]}
-
-        module = types.SimpleNamespace(Llama=FakeLlama)
+        llama = mock.Mock(return_value={"choices": [{"text": " real answer"}]})
+        module = types.SimpleNamespace(Llama=mock.Mock(return_value=llama))
         with mock.patch.dict(sys.modules, {"llama_cpp": module}):
             adapter = LlamaCppAdapter({"path": "tiny.gguf"})
             self.assertEqual(adapter.generate("question"), " real answer")
+        module.Llama.assert_called_once_with(
+            model_path="tiny.gguf", n_ctx=2048, n_gpu_layers=0, verbose=False
+        )
 
     def test_llama_python_forwards_top_p(self) -> None:
-        calls: list[dict] = []
-
-        class FakeLlama:
-            def __init__(self, **kwargs):
-                pass
-
-            def __call__(self, prompt, **kwargs):
-                calls.append(kwargs)
-                return {"choices": [{"text": "sampled"}]}
-
-        module = types.SimpleNamespace(Llama=FakeLlama)
+        llama = mock.Mock(return_value={"choices": [{"text": "sampled"}]})
+        module = types.SimpleNamespace(Llama=mock.Mock(return_value=llama))
         with mock.patch.dict(sys.modules, {"llama_cpp": module}):
             adapter = LlamaCppAdapter({"path": "tiny.gguf"})
             self.assertEqual(adapter.generate("question", top_p=0.7, temperature=0.8), "sampled")
-        self.assertEqual(calls[0]["top_p"], 0.7)
-        self.assertEqual(calls[0]["temperature"], 0.8)
+        llama.assert_called_once_with(
+            "question", max_tokens=32, temperature=0.8, top_p=0.7, echo=False
+        )
 
     def test_llama_cli_forwards_top_p_and_honors_timeout(self) -> None:
         adapter = LlamaCppAdapter({"path": "tiny.gguf"})
@@ -399,6 +390,7 @@ class DetectBackendProducerShapesTest(unittest.TestCase):
             ({"loader_hint": "hf", "source_format": "safetensors"}, "huggingface"),
             ({"loader_hint": "transformers", "checkpoint_format": "safetensors"}, "huggingface"),
             ({"source_format": "hf", "checkpoint_format": "safetensors"}, "huggingface"),
+            ({"loader_hint": "huggingface", "format": "bnb-4bit"}, "huggingface"),
             ({"loader_hint": "vllm", "format": "gguf"}, "vllm"),
         ]
         for fields, backend in cases:
@@ -443,164 +435,85 @@ class DetectBackendProducerShapesTest(unittest.TestCase):
 
 
 class HuggingFaceAdapterBehaviourTest(unittest.TestCase):
-    """`HuggingFaceAdapter.load`/`generate` were only assertIsInstance-checked.
+    def setUp(self) -> None:
+        self.tokenizer = _FakeHfTokenizer(prompt_ids=[11, 12, 13])
+        self.model = mock.Mock(spec=["parameters", "generate"])
+        self.model.parameters.return_value = iter([types.SimpleNamespace(device="cuda:0")])
+        self.model.generate.return_value = [[11, 12, 13, 21, 22]]
+        self.load_tokenizer = mock.Mock(return_value=self.tokenizer)
+        self.load_model = mock.Mock(return_value=self.model)
+        transformers = types.SimpleNamespace(
+            AutoTokenizer=types.SimpleNamespace(from_pretrained=self.load_tokenizer),
+            AutoModelForCausalLM=types.SimpleNamespace(from_pretrained=self.load_model),
+        )
+        self.enterContext(mock.patch.dict(sys.modules, {"transformers": transformers}))
 
-    Both `trust_remote_code` call sites and the prompt-stripping decode had no
-    behavioural coverage, unlike the llama.cpp and vLLM adapters.
-    """
-
-    def test_trust_remote_code_reaches_both_from_pretrained_calls(self):
-        calls = {}
-
-        tokenizer = mock.MagicMock()
-        encoded = mock.MagicMock()
-        encoded.to.return_value = encoded
-        encoded.__getitem__.return_value = [[1, 2, 3]]
-        tokenizer.return_value = encoded
-        tokenizer.decode.return_value = "the prompt and then the completion"
-        tokenizer.eos_token_id = 0
-
-        model = mock.MagicMock()
-        model.generate.return_value = [[1, 2, 3, 4]]
-        model.device = "cpu"
-
-        def tok_from_pretrained(path, **kwargs):
-            calls["tokenizer"] = kwargs
-            return tokenizer
-
-        def model_from_pretrained(path, **kwargs):
-            calls["model"] = kwargs
-            return model
-
-        stub = types.ModuleType("transformers")
-        stub.AutoTokenizer = mock.MagicMock()
-        stub.AutoTokenizer.from_pretrained = tok_from_pretrained
-        stub.AutoModelForCausalLM = mock.MagicMock()
-        stub.AutoModelForCausalLM.from_pretrained = model_from_pretrained
-
-        with mock.patch.dict(sys.modules, {"transformers": stub}):
-            adapter = HuggingFaceAdapter(
-                {"model_id_or_local_path": "/models/x", "format": "safetensors"},
-                trust_remote_code=True,
-            )
-            adapter.load()
-
-        self.assertTrue(calls["tokenizer"].get("trust_remote_code"))
-        self.assertTrue(calls["model"].get("trust_remote_code"))
-
-    def test_trust_remote_code_defaults_to_false_at_both_call_sites(self):
-        calls = {}
-
-        def tok_from_pretrained(path, **kwargs):
-            calls["tokenizer"] = kwargs
-            return _FakeHfTokenizer(prompt_ids=[])
-
-        def model_from_pretrained(path, **kwargs):
-            calls["model"] = kwargs
-            return _FakeHfModel(output=[])
-
-        stub = types.ModuleType("transformers")
-        stub.AutoTokenizer = types.SimpleNamespace(from_pretrained=tok_from_pretrained)
-        stub.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=model_from_pretrained)
-        with mock.patch.dict(sys.modules, {"transformers": stub}):
-            HuggingFaceAdapter({"model_id_or_local_path": "/models/x"}).load()
-        self.assertIs(calls["tokenizer"]["trust_remote_code"], False)
-        self.assertIs(calls["model"]["trust_remote_code"], False)
-
-    def _loaded_adapter(self, model: _FakeHfModel, tokenizer: _FakeHfTokenizer, **options):
-        stub: Any = types.ModuleType("transformers")
-        stub.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda path, **kw: tokenizer)
-        stub.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=lambda path, **kw: model)
-        with mock.patch.dict(sys.modules, {"transformers": stub}):
-            adapter = HuggingFaceAdapter({"model_id_or_local_path": "/models/x"}, **options)
-            adapter.load()
+    def _loaded_adapter(self, **options):
+        adapter = HuggingFaceAdapter({"model_id_or_local_path": "/models/x"}, **options)
+        adapter.load()
         return adapter
 
+    def test_trust_remote_code_reaches_both_from_pretrained_calls(self):
+        with self.assertWarnsRegex(UserWarning, "trust_remote_code=True"):
+            self._loaded_adapter(trust_remote_code=True)
+        self.load_tokenizer.assert_called_once_with("/models/x", trust_remote_code=True)
+        self.load_model.assert_called_once_with("/models/x", trust_remote_code=True)
+
+    def test_trust_remote_code_defaults_to_false_at_both_call_sites(self):
+        self._loaded_adapter()
+        self.load_tokenizer.assert_called_once_with("/models/x", trust_remote_code=False)
+        self.load_model.assert_called_once_with("/models/x", trust_remote_code=False)
+
     def test_generate_moves_inputs_to_model_device_and_strips_the_prompt(self):
-        tokenizer = _FakeHfTokenizer(prompt_ids=[11, 12, 13])
-        model = _FakeHfModel(output=[11, 12, 13, 21, 22], device="cuda:0")
-        adapter = self._loaded_adapter(model, tokenizer)
+        text = self._loaded_adapter().generate("question", max_tokens=8)
 
-        text = adapter.generate("question", max_tokens=8)
-
-        self.assertEqual(tokenizer.encoded.moved_to, "cuda:0")
-        # Only the tokens after the prompt are decoded.
-        self.assertEqual(tokenizer.decoded, [([21, 22], True)])
+        self.assertEqual(self.tokenizer.encoded.moved_to, "cuda:0")
+        self.assertEqual(self.tokenizer.decoded, [([21, 22], True)])
         self.assertEqual(text, "decoded:21,22")
-        kwargs = model.generate_kwargs
+        kwargs = self.model.generate.call_args.kwargs
         self.assertEqual(kwargs["max_new_tokens"], 8)
         self.assertEqual(kwargs["input_ids"].ids, [11, 12, 13])
 
     def test_generate_is_greedy_at_zero_temperature(self):
-        tokenizer = _FakeHfTokenizer(prompt_ids=[1])
-        model = _FakeHfModel(output=[1, 2])
-        adapter = self._loaded_adapter(model, tokenizer)
+        self._loaded_adapter().generate("q")
 
-        adapter.generate("q")
-
-        kwargs = model.generate_kwargs
+        kwargs = self.model.generate.call_args.kwargs
         self.assertFalse(kwargs["do_sample"])
         # transformers warns when temperature != 1.0 with do_sample=False.
         self.assertEqual(kwargs["temperature"], 1.0)
 
     def test_generate_samples_and_forwards_top_p_above_zero_temperature(self):
-        tokenizer = _FakeHfTokenizer(prompt_ids=[1])
-        model = _FakeHfModel(output=[1, 2])
-        adapter = self._loaded_adapter(model, tokenizer)
+        self._loaded_adapter().generate("q", temperature=0.7, top_p=0.9)
 
-        adapter.generate("q", temperature=0.7, top_p=0.9)
-
-        kwargs = model.generate_kwargs
+        kwargs = self.model.generate.call_args.kwargs
         self.assertTrue(kwargs["do_sample"])
         self.assertEqual(kwargs["temperature"], 0.7)
         self.assertEqual(kwargs["top_p"], 0.9)
 
     def test_generate_skips_device_move_for_a_parameterless_model(self):
-        tokenizer = _FakeHfTokenizer(prompt_ids=[1])
-        model = _FakeHfModel(output=[1, 2], device=None)
-        adapter = self._loaded_adapter(model, tokenizer)
-
-        adapter.generate("q")
-
-        self.assertIsNone(tokenizer.encoded.moved_to)
+        self.model.parameters.return_value = iter(())
+        self._loaded_adapter().generate("q")
+        self.assertIsNone(self.tokenizer.encoded.moved_to)
 
     def test_unsupported_from_pretrained_options_are_dropped_with_a_warning(self):
-        captured = {}
-        stub = types.ModuleType("transformers")
-        stub.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda path, **kw: None)
-
-        def model_from_pretrained(path, **kw):
-            captured.update(kw)
-            return _FakeHfModel([])
-
-        stub.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=model_from_pretrained)
-        with mock.patch.dict(sys.modules, {"transformers": stub}):
-            adapter = HuggingFaceAdapter(
-                {"model_id_or_local_path": "/models/x"},
-                torch_dtype="bfloat16",
-                not_a_real_option=1,
-            )
-            with self.assertWarnsRegex(UserWarning, "not_a_real_option"):
-                adapter.load()
-        self.assertEqual(captured, {"trust_remote_code": False, "torch_dtype": "bfloat16"})
+        with self.assertWarnsRegex(UserWarning, "not_a_real_option"):
+            self._loaded_adapter(torch_dtype="bfloat16", not_a_real_option=1)
+        self.load_tokenizer.assert_called_once_with("/models/x", trust_remote_code=False)
+        self.load_model.assert_called_once_with(
+            "/models/x", trust_remote_code=False, torch_dtype="bfloat16"
+        )
 
     def test_missing_transformers_is_unavailable(self):
         with mock.patch("benchmarks.models.importlib.import_module", side_effect=ImportError):
             with self.assertRaisesRegex(BackendUnavailableError, "transformers"):
-                HuggingFaceAdapter({"model_id_or_local_path": "/models/x"}).load()
-
-
-class _FakeIds:
-    def __init__(self, ids: list[int]) -> None:
-        self.ids = ids
-        self.shape = (1, len(ids))
+                self._loaded_adapter()
 
 
 class _FakeEncoding(dict):
     """Mimics transformers.BatchEncoding: a mapping with a ``.to(device)``."""
 
     def __init__(self, ids: list[int]) -> None:
-        super().__init__(input_ids=_FakeIds(ids))
+        super().__init__(input_ids=types.SimpleNamespace(ids=ids, shape=(1, len(ids))))
         self.moved_to = None
 
     def to(self, device):
@@ -621,22 +534,6 @@ class _FakeHfTokenizer:
     def decode(self, ids, skip_special_tokens):
         self.decoded.append((list(ids), skip_special_tokens))
         return "decoded:" + ",".join(str(i) for i in ids)
-
-
-class _FakeHfModel:
-    def __init__(self, output: list[int], device: str | None = "cpu") -> None:
-        self.output = output
-        self.device = device
-        self.generate_kwargs: dict | None = None
-
-    def parameters(self):
-        if self.device is None:
-            return iter(())
-        return iter([types.SimpleNamespace(device=self.device)])
-
-    def generate(self, **kwargs):
-        self.generate_kwargs = kwargs
-        return [self.output]
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -662,15 +559,14 @@ def _recognized_hint_value(value: Any) -> bool:
     and artifact formats via _backend_from_artifact, which accepts the exact
     table values plus the ``safetensors`` prefix rule, so variants like
     ``safetensors-fp16`` count. The ``.gguf``/``.safetensors`` suffix checks
-    in _backend_from_artifact apply only to the model path, which is passed
-    as "" here, so a hint value such as ``weights.gguf`` is not recognised.
+    apply only to a model path, so a hint like ``weights.gguf`` is not recognised.
     """
     normalized = _normalized_value(value)
     if normalized == "custom_artifact" or normalized in _KNOWN_UNSUPPORTED_RUNTIMES:
         return True
     if normalized not in _FORMAT_NAMES_IN_RUNTIME_TABLE and _backend_from_runtime(normalized):
         return True
-    return _backend_from_artifact(normalized, "") is not None
+    return _backend_from_artifact(normalized) is not None
 
 
 class ModelAdapterConfigDetectionTest(unittest.TestCase):

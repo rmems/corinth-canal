@@ -12,13 +12,7 @@ use std::path::PathBuf;
 
 #[test]
 fn cloud_lineup_parses_valid_toml() {
-    let tmp = std::env::temp_dir().join(format!(
-        "cloud_test_{}.toml",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tmp = unique_temp("cloud_test", "fixture.toml");
     std::fs::write(
         &tmp,
         r#"
@@ -54,9 +48,8 @@ required_env_vars = ["TEST_ENDPOINT", "TEST_API_KEY"]
     assert!(!e.cloud_provider_available());
 }
 
-#[test]
-fn cloud_execution_guard_fails_when_provider_unavailable() {
-    let entry = corinth_canal::CloudModelSpec {
+fn cloud_entry_requiring(variable: &str) -> corinth_canal::CloudModelSpec {
+    corinth_canal::CloudModelSpec {
         slug: "test_model".into(),
         family: Some(ModelFamily::Olmoe),
         cloud_model_id: "test/model".into(),
@@ -66,8 +59,13 @@ fn cloud_execution_guard_fails_when_provider_unavailable() {
         active_params: "1B".into(),
         total_params: "7B".into(),
         provider_format: "nvcf-nim".into(),
-        required_env_vars: vec!["UNSET_VAR_XYZ".into()],
-    };
+        required_env_vars: vec![variable.into()],
+    }
+}
+
+#[test]
+fn cloud_execution_guard_fails_when_provider_unavailable() {
+    let entry = cloud_entry_requiring("UNSET_VAR_XYZ");
     let err = cloud_execution_guard(&entry).unwrap_err();
     assert!(err.contains("UNSET_VAR_XYZ"));
     assert!(err.contains("Dioscuri-Cloud"));
@@ -75,30 +73,13 @@ fn cloud_execution_guard_fails_when_provider_unavailable() {
 
 #[test]
 fn cloud_execution_guard_passes_when_provider_available() {
-    let entry = corinth_canal::CloudModelSpec {
-        slug: "test_model".into(),
-        family: Some(ModelFamily::Olmoe),
-        cloud_model_id: "test/model".into(),
-        source_url: "https://example.com".into(),
-        target: ModelTarget::Cloud,
-        architecture: ModelArchitectureClass::Moe,
-        active_params: "1B".into(),
-        total_params: "7B".into(),
-        provider_format: "nvcf-nim".into(),
-        required_env_vars: vec!["PATH".into()],
-    };
+    let entry = cloud_entry_requiring("PATH");
     assert!(cloud_execution_guard(&entry).is_ok());
 }
 
 #[test]
 fn cloud_lineup_unknown_family_reported_on_stderr() {
-    let tmp = std::env::temp_dir().join(format!(
-        "cloud_unknown_{}.toml",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tmp = unique_temp("cloud_unknown", "fixture.toml");
     std::fs::write(
         &tmp,
         r#"
@@ -131,20 +112,8 @@ fn lineup_env_path_helpers_are_reachable() {
 
 #[test]
 fn safetensors_lineup_parses_valid_toml() {
-    let tmp = std::env::temp_dir().join(format!(
-        "safetensors_test_{}.toml",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let existing_file = std::env::temp_dir().join(format!(
-        "st_dummy_{}.safetensors",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tmp = unique_temp("safetensors_test", "fixture.toml");
+    let existing_file = unique_temp("st_dummy", "owner's weights.safetensors");
     std::fs::write(&existing_file, b"test").unwrap();
 
     std::fs::write(
@@ -154,10 +123,10 @@ fn safetensors_lineup_parses_valid_toml() {
 [[model]]
 slug = "test_st_model"
 family = "olmoe"
-path = '{}'
+path = {}
 target = "local"
 "#,
-            existing_file.display()
+            toml::Value::try_from(&existing_file).unwrap()
         ),
     )
     .unwrap();
@@ -177,13 +146,7 @@ target = "local"
 
 #[test]
 fn safetensors_lineup_skips_missing_paths() {
-    let tmp = std::env::temp_dir().join(format!(
-        "st_missing_{}.toml",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let tmp = unique_temp("st_missing", "fixture.toml");
     std::fs::write(
         &tmp,
         r#"
@@ -201,13 +164,8 @@ target = "local"
     assert!(entries.is_empty());
 }
 
-/// Every `provider_format` the checklist and `docs/RUN_PROFILES.md` recognize.
-///
-/// Two kinds of value live here and the docs list both: an API protocol the
-/// provider speaks (`nvcf-nim`, `openai-compat`, `vertex-ai`, `watsonx-saas`)
-/// and a weights format downloaded and run on our own GPU (`safetensors`,
-/// `fp8-safetensors`). Nothing in `src/` validates this field, so this list
-/// and the docs are the only thing keeping the vocabulary from drifting.
+/// API protocols and weight formats documented in docs/CLOUD_MODELS.md.
+/// The runtime parser accepts arbitrary provider formats.
 const RECOGNIZED_PROVIDER_FORMATS: &[&str] = &[
     "nvcf-nim",
     "openai-compat",
@@ -333,9 +291,7 @@ fn cloud_lineup_shipped_inventory_parses() {
         assert!(
             RECOGNIZED_PROVIDER_FORMATS.contains(&entry.provider_format.as_str()),
             "slug '{}' has provider_format '{}', which is not one of {:?}; \
-             add it to the documented set in \
-             docs/MODEL_SOURCE_VERIFICATION_CHECKLIST.md and \
-             docs/RUN_PROFILES.md if it is legitimate",
+             update RECOGNIZED_PROVIDER_FORMATS and docs/CLOUD_MODELS.md if it is legitimate",
             entry.slug,
             entry.provider_format,
             RECOGNIZED_PROVIDER_FORMATS
@@ -360,10 +316,11 @@ fn unique_temp(prefix: &str, suffix: &str) -> PathBuf {
 }
 
 fn write_gguf_lineup(toml: &str) -> (PathBuf, PathBuf) {
-    let checkpoint = unique_temp("gguf_lineup", "present.gguf");
+    let checkpoint = unique_temp("gguf_lineup", "owner's weights.gguf");
     std::fs::write(&checkpoint, b"not-a-real-gguf").unwrap();
     let lineup = unique_temp("gguf_lineup", "lineup.toml");
-    let rendered = toml.replace("{PRESENT}", &checkpoint.display().to_string());
+    let path = toml::Value::try_from(&checkpoint).unwrap();
+    let rendered = toml.replace("{PRESENT}", &path.to_string());
     std::fs::write(&lineup, rendered).unwrap();
     (lineup, checkpoint)
 }
@@ -375,7 +332,7 @@ fn gguf_lineup_skips_missing_checkpoints_without_strict() {
 [[model]]
 slug = "present_model"
 family = "olmoe"
-path = '{PRESENT}'
+path = {PRESENT}
 
 [[model]]
 slug = "missing_model"
@@ -406,7 +363,7 @@ fn gguf_lineup_strict_names_unresolved_slugs() {
 [[model]]
 slug = "present_model"
 family = "olmoe"
-path = '{PRESENT}'
+path = {PRESENT}
 
 [[model]]
 slug = "missing_alpha"
@@ -448,7 +405,7 @@ fn gguf_lineup_strict_succeeds_when_every_entry_resolves() {
 [[model]]
 slug = "only_model"
 family = "olmoe"
-path = '{PRESENT}'
+path = {PRESENT}
 "#,
     );
 

@@ -145,62 +145,25 @@ Systems, Nsight Compute, and DCGM commands, lives in `docs/CUDA_VALIDATION.md`.
 | Probe preferred synapse tensor selection only | `just synapse-diag` |
 | Same probe, fail the process on any row error | `just synapse-diag-strict` |
 
-`examples/synapse_diagnostic.rs` is the cheapest way to explain why a checkpoint
-selected any of the eight sources — `real`, `dequantized-q8_0`,
-`dequantized-q5_k`, `dequantized-q6_k`, `dequantized-iq3_m`,
-`dequantized-int4`, `routing-f32` or `synthetic-fallback`. It does not run SAAQ ticks or bring up the GPU temporal
-loop; it only loads checkpoint metadata and the preferred synapse tensor facts
-that drive the adapter. It goes through `Router::load_with_family_and_mode`,
-which dispatches on the path, so it covers safetensors directories as well as
-GGUF files — including the `dequantized-int4` source, which is safetensors-only.
+The CUDA example probes each checkpoint without running SAAQ ticks. For either
+GGUF mode, clear `SAFETENSORS_LINEUP_CONFIG` and `CLOUD_LINEUP_CONFIG` in the
+shell and `.env.local` to skip their startup checks. For one checkpoint, also
+clear `LINEUP_CONFIG` and set `CHECKPOINT_PATH`. For a lineup, set
+`LINEUP_CONFIG` and `LINEUP_STRICT=1` to require every declared path.
+It reports the file's family, architecture, and quantization alongside the
+selected tensor's type, dimensions, and [synapse source](ARCHITECTURE.md#model-loading-and-routing-bridge).
+A mixed-quant GGUF can select a different type than its filename suggests.
 
-The console line reports both:
-
-- the file-level family / architecture / quantization context
-- the selected tensor's actual `ggml_type`, dimensions, and derived synapse
-  source
-
-This matters for mixed-quant checkpoints. If the example prints a file whose
-name contains `IQ4_NL` but the `type=` field shows `Q8_0` and the `source=`
-field shows `dequantized-q8_0`, that is expected: the adapter branches on the
-actual `ggml_type` of `blk.0.attn_q.weight`, not on the filename suffix.
-
-The example also writes `<output_root>/synapse_diagnostic.json` for a structured
-record of the same fields. Probe failures land on the row as `error` rather
-than aborting the loop. `just synapse-diag` keeps that non-fatal so
-exploratory probing can inspect a mixed lineup; `just synapse-diag-strict`
-(`SYNAPSE_DIAG_STRICT=1`) exits non-zero when any row has `error: Some(_)`.
+The example also writes `<output_root>/synapse_diagnostic.json` with a row for
+each resolved checkpoint. Successful rows omit `error`. Failed rows include
+the error message. `just synapse-diag` reports probe failures and continues.
+`just synapse-diag-strict` exits non-zero if any row has an `error` field.
 An empty resolved-model list always exits non-zero, even without the flag.
 
 ## Cloud model lineup
 
-Cloud model execution is delegated to Dioscuri-Cloud. corinth-canal is
-responsible for model selection, experiment metadata stamping, and fail-fast
-validation — not for infrastructure provisioning.
-
-### Cloud lineup config
-
-| Profile | Command |
-|---------|---------|
-| Validate cloud lineup metadata file | `cargo test --no-default-features cloud_lineup -- --nocapture` |
-
-Each cloud entry carries:
-
-- `cloud_model_id` — provider-qualified identifier passed to Dioscuri-Cloud
-- `source_url` — canonical model card
-- `target` — always `"cloud"`
-- `architecture` — `"moe"` or `"dense"`
-- `active_params` / `total_params` — informational parameter counts
-- `provider_format` — expected runtime format. Either an API protocol the
-  provider speaks (`nvcf-nim`, `openai-compat`, `vertex-ai`, `watsonx-saas`) or
-  a weights format downloaded and run on our own GPU (`safetensors`,
-  `fp8-safetensors`); every shipped entry is the latter. No code validates it;
-  `cloud_lineup_shipped_inventory_parses` asserts the set
-- `required_env_vars` — env var names that must be set for execution
-
-`CLOUD_LINEUP_CONFIG` parsing and cloud execution guards currently live in
-`examples/support/mod.rs`. The main `just saaq` runner path is not yet wired to
-consume cloud lineup config directly.
+See the [cloud model lineup guide](CLOUD_MODELS.md) for the inventory,
+startup validation, and the CPU parser check.
 
 ## Safetensors manifest
 
@@ -208,30 +171,13 @@ consume cloud lineup config directly.
 |---------|---------|
 | Inspect a single Safetensors checkpoint | `cargo run --example safetensors_manifest --no-default-features -- <checkpoint-or-dir> artifacts/safetensors_manifest.json` |
 
-The safetensors lineup template (`configs/local_safetensors_lineup.template.toml`) can be copied to `configs/safetensors_lineup.toml`; helper utilities in `examples/support/mod.rs` parse the local copy. The `safetensors_manifest` example
-currently uses positional CLI arguments for single-checkpoint inspection.
-
-Local entries onboarded:
-
-| Slug | Model | Shards |
-|------|-------|--------|
-| `nemotron_3_nano_4b` | nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16 | 1 |
-| `granite_3_1_3b_a800m` | ibm-granite/granite-3.1-3b-a800m-base | 2 |
-| `trinity_nano_base` | arcee-ai/Trinity-Nano-Base | 7 |
-| `phi_tiny_moe_instruct` | microsoft/Phi-tiny-MoE-instruct | 2 |
-| `moonlight_16b_a3b_bnb_4bit` | slowfastai/Moonlight-16B-A3B-bnb-4bit | 2 |
-
-Use Safetensors manifests when the goal is checkpoint anatomy: tensor names,
-dtypes, shapes, byte sizes, source shards, and recognizable MoE router/expert
-candidates. The manifest generator reads only Safetensors headers plus optional
-Hugging Face `.safetensors.index.json` metadata; it does not create a project,
-run activation tracing, or load tensor payload bytes.
-
-Use GGUF when the goal is current `corinth-canal` runtime routing. The
-`Router` path remains GGUF-backed for token embedding extraction, routing
-tensor access, and GPU synapse-source selection. Safetensors support is a setup
-and inspection adapter for experiment preparation, not a replacement for the
-runtime GGUF bridge.
+The example accepts a weights file, a shard index, or a checkpoint directory.
+Its manifest lists tensor names, dtypes, shapes, byte sizes, source shards,
+and candidate MoE tensors. For runtime loading, copy the
+[lineup template](../configs/local_safetensors_lineup.template.toml) to
+`configs/safetensors_lineup.toml`, point each entry at the **directory**
+containing `config.json` and its weights, and set `SAFETENSORS_LINEUP_CONFIG`.
+See [inspection and loading](ARCHITECTURE.md#model-loading-and-routing-bridge).
 
 ## CSV replay
 
@@ -269,57 +215,19 @@ CSV uses `TELEMETRY_SOURCE=csv TELEMETRY_CSV_PATH=… just saaq-csv`.
 
 ## Model discovery
 
-If `CHECKPOINT_PATH` is unset, `saaq_latent_calibration` auto-discovers
-checkpoints under `$HOME/Downloads/SNN_Quantization/`. The candidate list is
-hardcoded in `examples/support/mod.rs::discover_validation_models` — **consult
-that array rather than this list**, which is a snapshot and has drifted before.
-As of this writing it holds eleven entries, by slug:
+With no configured local lineup or `CHECKPOINT_PATH`, `saaq_latent_calibration`
+scans `$HOME/Downloads/SNN_Quantization/` using the candidate list in
+[`discover_validation_models`](../examples/support/mod.rs).
+The scan includes the dense `glm46v_flash_q8_0` checkpoint, which lacks the
+`expert_count` required for GGUF routing. `just saaq-campaign` requires
+`LINEUP_CONFIG` with `LINEUP_STRICT=1` so both phases use the same declared
+models and missing files stop the campaign.
 
-`olmoe_baseline`, `qwen3_moe_i1_iq3_m`, `gemma4_26b_a4b_iq4_nl`,
-`deepseek_coder_v2_lite_q6_k_l`, `llama_3_2_dark_champion_q5_k_m`,
-`zaya1_8b_q8_0`, `glm46v_flash_q8_0`, `kimi_vl_a3b_q6_k`,
-`marco_nano_base_q8_0`, `moonlight_16b_a3b_q4_k_m`,
-`granite_3_1_3b_a800m_q4_k_m`.
-
-Not all of them are MoE. `glm46v_flash_q8_0` is a **dense** checkpoint with no
-`expert_count`, so `resolve_gguf_topology` rejects it (`src/moe/adapter.rs:201`)
-and any sweep that reaches it aborts. That is why `just saaq-campaign` requires
-an explicit `LINEUP_CONFIG` rather than falling through to this scan, and why
-the recipe also sets `LINEUP_STRICT=1`: skip-and-continue on missing
-checkpoints would let the two phases run different model sets and still
-report success.
-
-This discovery root is a machine-local convention on the author's Fedora
-box. CI and contributor machines should set `CHECKPOINT_PATH`
-explicitly.
-
-Do not assume the filename suffix tells you which GPU synapse path will be
-used. Synapse selection is per-tensor: the adapter inspects the actual
-`ggml_type` of `blk.0.attn_q.weight`. A checkpoint labeled `IQ4_NL` at the file
-level may still route through `dequantized-q8_0` if that tensor is stored as
-`Q8_0` in the GGUF payload.
+For reproducible runs, set a lineup or `CHECKPOINT_PATH` explicitly.
+[RunConfig](../examples/support/config.rs) selects the GGUF lineup first,
+then the Safetensors lineup, then a single checkpoint, then discovery.
 
 ## Supported routing/model surfaces reflected in code
 
-Routing modes:
-
-- `StubUniform`
-- `DenseSim`
-- `SpikingSim`
-
-Projection modes (selected via `PROJECTION_MODE`, default `SpikingTernary`):
-
-- `RateSum`
-- `TemporalHistogram`
-- `MembraneSnapshot`
-- `SpikingTernary`
-
-Model families supported by the GGUF adapter layer:
-
-- `Olmoe`
-- `Qwen3Moe`
-- `Gemma4`
-- `DeepSeek2`
-- `LlamaMoe`
-- `Zaya`
-- `Glm4`
+See [routing and projection modes](ARCHITECTURE.md#routing--projection-modes)
+and [`ModelFamily::from_alias`](../src/types.rs) for the accepted family names.
