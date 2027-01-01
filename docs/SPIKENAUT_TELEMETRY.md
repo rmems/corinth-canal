@@ -33,10 +33,10 @@ just spikenaut-smoke tests/fixtures/spikenaut/gpu_sample.jsonl
 TELEMETRY_SOURCE=csv TELEMETRY_CSV_PATH=artifacts/spikenaut_gpu.csv just saaq-csv
 ```
 
-By default, the first recognizable JSON object selects the domain for the file. To override it or cap the number of mapped rows, pass the flags to the example directly:
+By default, the first recognizable JSON object selects the domain for the file. To preview the first two of the four mapped rows, specify the GPU domain and write to a separate file. This leaves the full replay CSV intact.
 
 ```bash
-cargo run --example spikenaut_ingest --no-default-features -- tests/fixtures/spikenaut/gpu_sample.jsonl artifacts/spikenaut_gpu.csv --domain gpu --limit 10
+cargo run --example spikenaut_ingest --no-default-features -- tests/fixtures/spikenaut/gpu_sample.jsonl artifacts/spikenaut_gpu_preview.csv --domain gpu --limit 2
 ```
 
 ## Timestamp policy
