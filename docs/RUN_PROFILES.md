@@ -145,17 +145,18 @@ Systems, Nsight Compute, and DCGM commands, lives in `docs/CUDA_VALIDATION.md`.
 | Probe preferred synapse tensor selection only | `just synapse-diag` |
 | Same probe, fail the process on any row error | `just synapse-diag-strict` |
 
-The CUDA example probes each checkpoint without running SAAQ ticks. Set
-`CHECKPOINT_PATH` for a single model or `LINEUP_CONFIG` for a GGUF lineup.
+The CUDA example probes each checkpoint without running SAAQ ticks. For one
+GGUF, set `CHECKPOINT_PATH` and clear both `LINEUP_CONFIG` and
+`SAFETENSORS_LINEUP_CONFIG` in the shell and `.env.local`. For a GGUF lineup,
+set `LINEUP_CONFIG` and `LINEUP_STRICT=1` to require every declared path.
 It reports the file's family, architecture, and quantization alongside the
 selected tensor's type, dimensions, and [synapse source](ARCHITECTURE.md#model-loading-and-routing-bridge).
 A mixed-quant GGUF can select a different type than its filename suggests.
 
-The example also writes `<output_root>/synapse_diagnostic.json` for a structured
-record of the same fields. Probe failures land on the row as `error` rather
-than aborting the loop. `just synapse-diag` keeps that non-fatal so
-exploratory probing can inspect a mixed lineup; `just synapse-diag-strict`
-(`SYNAPSE_DIAG_STRICT=1`) exits non-zero when any row has `error: Some(_)`.
+The example also writes `<output_root>/synapse_diagnostic.json` with a row for
+each resolved checkpoint. Successful rows omit `error`. Failed rows include
+the error message. `just synapse-diag` reports probe failures and continues.
+`just synapse-diag-strict` exits non-zero if any row has an `error` field.
 An empty resolved-model list always exits non-zero, even without the flag.
 
 ## Cloud model lineup
@@ -169,12 +170,13 @@ startup validation, and the CPU parser check.
 |---------|---------|
 | Inspect a single Safetensors checkpoint | `cargo run --example safetensors_manifest --no-default-features -- <checkpoint-or-dir> artifacts/safetensors_manifest.json` |
 
-The example reads headers and optional Hugging Face index metadata for one
-checkpoint. Its manifest lists tensor names, dtypes, shapes, byte sizes, source
-shards, and candidate MoE tensors. For runtime loading, copy the
+The example accepts a weights file, a shard index, or a checkpoint directory.
+Its manifest lists tensor names, dtypes, shapes, byte sizes, source shards,
+and candidate MoE tensors. For runtime loading, copy the
 [lineup template](../configs/local_safetensors_lineup.template.toml) to
-`configs/safetensors_lineup.toml`, fill in local paths, and set
-`SAFETENSORS_LINEUP_CONFIG`. See [inspection and loading](ARCHITECTURE.md#model-loading-and-routing-bridge).
+`configs/safetensors_lineup.toml`, point each entry at the **directory**
+containing `config.json` and its weights, and set `SAFETENSORS_LINEUP_CONFIG`.
+See [inspection and loading](ARCHITECTURE.md#model-loading-and-routing-bridge).
 
 ## CSV replay
 

@@ -70,11 +70,12 @@ LLM-models-onboarding branch.*
 
 - [ ] `cargo check --no-default-features` passes.
 - [ ] `cargo test --no-default-features` passes.
-- [ ] For local GGUF, set `CHECKPOINT_PATH` or `LINEUP_CONFIG` and run
+- [ ] For one GGUF, clear `LINEUP_CONFIG` and `SAFETENSORS_LINEUP_CONFIG` in
+      the shell and `.env.local`, then set `CHECKPOINT_PATH`. For a GGUF lineup,
+      set `LINEUP_CONFIG` and `LINEUP_STRICT=1`. Run
       [`just synapse-diag-strict`](RUN_PROFILES.md#synapse-diagnostic) with CUDA.
-      Require exit 0 and `error: null` for every row in
-      `<output_root>/synapse_diagnostic.json`. The non-strict recipe can
-      succeed with failed probes.
+      Require exit 0 and verify that `<output_root>/synapse_diagnostic.json`
+      has a row for each intended checkpoint and every row omits `error`.
 - [ ] For local safetensors, generate the [header manifest](RUN_PROFILES.md#safetensors-manifest)
       and verify the tensor names, dtypes, and shapes.
 - [ ] For cloud entries, run the [CPU lineup checks](CLOUD_MODELS.md#configuration).
