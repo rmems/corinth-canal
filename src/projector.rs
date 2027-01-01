@@ -44,6 +44,22 @@ fn feature_dim_for(snn_neurons: usize) -> usize {
     snn_neurons + (snn_neurons * TEMPORAL_BINS) + snn_neurons + IZ_NEURONS
 }
 
+fn replace_parameters(destination: &mut [f32], values: &[f32], name: &str) -> Result<()> {
+    if values.len() != destination.len() {
+        return Err(HybridError::InputLengthMismatch {
+            expected: destination.len(),
+            got: values.len(),
+        });
+    }
+    if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+        return Err(HybridError::InvalidConfig(format!(
+            "projector {name}[{index}] must be finite"
+        )));
+    }
+    destination.copy_from_slice(values);
+    Ok(())
+}
+
 /// SplitMix64 — a deterministic, dependency-free finalising hash.
 ///
 /// Used to derive Xavier-uniform weights from a flat index without pulling in
@@ -361,30 +377,21 @@ impl Projector {
     /// spine after each E-prop step.
     ///
     /// # Errors
-    /// Returns [`HybridError::InputLengthMismatch`] if the slice length ≠
-    /// `EMBEDDING_DIM × FEATURE_DIM`.
+    /// Returns [`HybridError::InputLengthMismatch`] if the slice length differs
+    /// from `EMBEDDING_DIM × FEATURE_DIM`, or [`HybridError::InvalidConfig`]
+    /// with the first non-finite value's flat index. Errors leave weights unchanged.
     pub fn load_weights(&mut self, weights: &[f32]) -> Result<()> {
-        let expected = EMBEDDING_DIM * self.feature_dim;
-        if weights.len() != expected {
-            return Err(HybridError::InputLengthMismatch {
-                expected,
-                got: weights.len(),
-            });
-        }
-        self.weights.copy_from_slice(weights);
-        Ok(())
+        replace_parameters(&mut self.weights, weights, "weights")
     }
 
     /// Replace the bias vector.
+    ///
+    /// # Errors
+    /// Returns [`HybridError::InputLengthMismatch`] if the slice length differs
+    /// from [`EMBEDDING_DIM`], or [`HybridError::InvalidConfig`] with the first
+    /// non-finite value's index. Errors leave the bias unchanged.
     pub fn load_bias(&mut self, bias: &[f32]) -> Result<()> {
-        if bias.len() != EMBEDDING_DIM {
-            return Err(HybridError::InputLengthMismatch {
-                expected: EMBEDDING_DIM,
-                got: bias.len(),
-            });
-        }
-        self.bias.copy_from_slice(bias);
-        Ok(())
+        replace_parameters(&mut self.bias, bias, "bias")
     }
 
     /// Reset GIF membrane state to zero.
@@ -652,10 +659,71 @@ mod tests {
     }
 
     #[test]
-    fn test_load_weights_length_check() {
-        let mut proj = Projector::new(ProjectionMode::RateSum);
-        let bad_weights = vec![0.0f32; 10]; // wrong length
-        assert!(proj.load_weights(&bad_weights).is_err());
+    fn parameter_loads_check_length_before_finiteness() {
+        let mut proj = Projector::with_input_neurons(ProjectionMode::RateSum, 4);
+        assert!(matches!(
+            proj.load_weights(&[f32::NAN]),
+            Err(HybridError::InputLengthMismatch { expected, got: 1 })
+                if expected == EMBEDDING_DIM * proj.feature_dim
+        ));
+        assert!(matches!(
+            proj.load_bias(&[f32::INFINITY]),
+            Err(HybridError::InputLengthMismatch {
+                expected: EMBEDDING_DIM,
+                got: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn rejected_parameter_loads_preserve_parameters_and_next_projection() {
+        let mut proj = Projector::with_input_neurons(ProjectionMode::RateSum, 4);
+        let mut control = Projector::with_input_neurons(ProjectionMode::RateSum, 4);
+        let spikes = dummy_spike_train(2, 4);
+        let potentials = [0.25; 4];
+        let iz_potentials = [15.0; IZ_NEURONS];
+        let weight_loader: fn(&mut Projector, &[f32]) -> Result<()> = Projector::load_weights;
+
+        for (name, len, load) in [
+            ("weights", proj.weights.len(), weight_loader),
+            ("bias", proj.bias.len(), Projector::load_bias),
+        ] {
+            let mut values = vec![0.25; len];
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for index in [0, len - 1] {
+                    values[index] = invalid;
+                    assert!(matches!(
+                        load(&mut proj, &values),
+                        Err(HybridError::InvalidConfig(message))
+                            if message == format!("projector {name}[{index}] must be finite")
+                    ));
+                    assert_eq!(proj.weights, control.weights);
+                    assert_eq!(proj.bias, control.bias);
+                    assert_eq!(
+                        proj.project(&spikes, &potentials, &iz_potentials).unwrap(),
+                        control
+                            .project(&spikes, &potentials, &iz_potentials)
+                            .unwrap()
+                    );
+                    values[index] = 0.25;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finite_parameter_loads_replace_weights_and_bias() {
+        let mut proj = Projector::with_input_neurons(ProjectionMode::RateSum, 4);
+        let mut weights = vec![0.0; proj.weights.len()];
+        weights[0] = 0.5;
+        let bias = vec![0.25; EMBEDDING_DIM];
+        proj.load_weights(&weights).unwrap();
+        proj.load_bias(&bias).unwrap();
+        assert_eq!(proj.weights, weights);
+        assert_eq!(proj.bias, bias);
+        let output = proj.project(&[vec![0]], &[0.0; 4], &[]).unwrap();
+        assert_eq!(output[0], 0.75_f32.tanh());
+        assert!(output[1..].iter().all(|&value| value == 0.25_f32.tanh()));
     }
 
     #[test]
