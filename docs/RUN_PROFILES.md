@@ -43,7 +43,7 @@ When emitted, the GPU routing telemetry CSV schema is:
 token_idx,best_score,best_walker,spike_count,mean_adaptation,active_fraction
 ```
 
-The routing writer reserves `mean_adaptation` and currently emits `0.0`.
+The routing writer currently writes `0.0000` in the reserved `mean_adaptation` column.
 
 The latent telemetry CSV includes both SAAQ trajectories via
 `SnnDualLatentCalibrator`:
