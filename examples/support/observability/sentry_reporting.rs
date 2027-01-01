@@ -8,10 +8,14 @@ use serde_json::json;
 use super::{REPO_NAME, SafeDiagnosticData, git_sha, redaction::redact_event, run_id};
 
 pub fn init_sentry(command: &'static str) -> Option<ClientInitGuard> {
-    let dsn = std::env::var("SENTRY_DSN")
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())?;
+    init_sentry_with_dsn(command, std::env::var("SENTRY_DSN").as_deref().ok())
+}
+
+pub(super) fn init_sentry_with_dsn(
+    command: &'static str,
+    dsn: Option<&str>,
+) -> Option<ClientInitGuard> {
+    let dsn = dsn.map(str::trim).filter(|value| !value.is_empty())?;
     let git_sha = git_sha();
     let release = resolve_sentry_release(&git_sha);
     let environment = std::env::var("SENTRY_ENVIRONMENT")

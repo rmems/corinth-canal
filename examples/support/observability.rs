@@ -108,10 +108,16 @@ pub fn start_command(command: &'static str) -> CommandObserver {
 fn run_id() -> String {
     static RUN_ID: OnceLock<String> = OnceLock::new();
 
-    RUN_ID
+    cached_run_id(&RUN_ID, || std::env::var("AGENTOS_RUN_ID").ok())
+}
+
+fn cached_run_id(
+    cache: &OnceLock<String>,
+    read_override: impl FnOnce() -> Option<String>,
+) -> String {
+    cache
         .get_or_init(|| {
-            std::env::var("AGENTOS_RUN_ID")
-                .ok()
+            read_override()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| {
                     let millis = SystemTime::now()
@@ -133,10 +139,11 @@ fn run_id() -> String {
 ///   3. `git rev-parse --short HEAD` in the source checkout (RM-1447).
 ///   4. Literal `"unknown"` when none of the sources resolve.
 pub fn git_sha() -> String {
-    if let Some(value) = std::env::var("AGENTOS_GIT_SHA")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    {
+    resolve_git_sha(std::env::var("AGENTOS_GIT_SHA").ok())
+}
+
+fn resolve_git_sha(override_sha: Option<String>) -> String {
+    if let Some(value) = override_sha.filter(|value| !value.trim().is_empty()) {
         return value;
     }
     // The build-time SHA is this executable's own revision: a stale binary

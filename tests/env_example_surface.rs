@@ -41,7 +41,6 @@ fn env_example_documents_keys_the_code_reads() {
         "CLOUD_LINEUP_CONFIG",
         "GPU_SMOKE_TICKS",
         "GROK1_ARTIFACT_READY",
-        "OBSERVABILITY_PROBE_MODE",
         "INPUT_DRIVE_GAIN",
         "STRICT_WRAPAROUND",
     ] {

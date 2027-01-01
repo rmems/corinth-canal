@@ -1,104 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use super::*;
-use std::process::Command as ProcessCommand;
-
-const SUBPROCESS_PROBE_ARG: &str = "__observability_probe";
-
-#[test]
-fn subprocess_probe() {
-    if !std::env::args().any(|arg| arg == SUBPROCESS_PROBE_ARG) {
-        return;
-    }
-
-    let value = match std::env::var("OBSERVABILITY_PROBE_MODE").ok().as_deref() {
-        Some("run_id") => start_command("probe").run_id,
-        Some("stable_run_id") => {
-            let first = run_id();
-            // Let the millisecond fallback advance so regenerating the ID fails.
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            assert_eq!(run_id(), first);
-            first
-        }
-        Some("git_sha") => git_sha(),
-        Some("sentry_enabled") => init_sentry("test_command").is_some().to_string(),
-        other => panic!("unknown probe mode: {other:?}"),
-    };
-    println!("OBSERVABILITY_PROBE_RESULT={value}");
-}
-
-/// libtest path of `subprocess_probe`, derived rather than hardcoded.
-///
-/// This file is `#[path]`-included from several targets, so its module
-/// path differs per target (`support::observability::tests` inside an
-/// example, `tests` in the standalone Cargo target). A hardcoded filter
-/// matched nothing outside the example targets, and the probe then
-/// produced no output at all — surfacing as "missing probe result"
-/// rather than as a wrong path. `module_path!()` minus the crate segment
-/// is exactly what libtest's `--exact` expects.
-fn probe_test_path() -> String {
-    let module = module_path!();
-    let without_crate = module
-        .split_once("::")
-        .map(|(_, rest)| rest)
-        .unwrap_or(module);
-    format!("{without_crate}::subprocess_probe")
-}
-
-fn run_probe(probe_mode: &str, envs: &[(&str, &str)]) -> String {
-    let output = ProcessCommand::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg(probe_test_path())
-        .arg("--nocapture")
-        .arg("--")
-        .arg(SUBPROCESS_PROBE_ARG)
-        .env_remove("AGENTOS_RUN_ID")
-        .env_remove("AGENTOS_GIT_SHA")
-        .env_remove("NR_INSERT_KEY")
-        .env_remove("SENTRY_DSN")
-        .env_remove("SENTRY_RELEASE")
-        .env_remove("SENTRY_ENVIRONMENT")
-        .env_remove("OBSERVABILITY_PROBE_MODE")
-        .env("OBSERVABILITY_PROBE_MODE", probe_mode)
-        .envs(envs.iter().copied())
-        .output()
-        .unwrap();
-
-    assert!(output.status.success(), "probe failed: {output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("OBSERVABILITY_PROBE_RESULT="))
-        .map(str::to_owned)
-        .expect("missing probe result")
-}
 
 #[test]
 fn run_id_uses_agentos_run_id_when_set() {
-    assert_eq!(
-        run_probe("run_id", &[("AGENTOS_RUN_ID", "run-123")]),
-        "run-123"
-    );
+    let cache = OnceLock::new();
+    assert_eq!(cached_run_id(&cache, || Some("run-123".into())), "run-123");
 }
 
 #[test]
 fn run_id_falls_back_to_corinth_canal_millis() {
-    let value = run_probe("run_id", &[]);
-    assert!(value.starts_with("corinth-canal-"));
-    assert!(value["corinth-canal-".len()..].parse::<u128>().is_ok());
+    for override_id in [None, Some("   ".into())] {
+        let cache = OnceLock::new();
+        let value = cached_run_id(&cache, || override_id);
+        assert!(
+            value
+                .strip_prefix("corinth-canal-")
+                .unwrap()
+                .parse::<u128>()
+                .is_ok()
+        );
+    }
 }
 
 #[test]
-fn run_id_is_stable_within_a_process() {
-    assert!(run_probe("stable_run_id", &[]).starts_with("corinth-canal-"));
+fn run_id_is_stable_after_fallback_initialization() {
+    let cache = OnceLock::new();
+    let first = cached_run_id(&cache, || None);
+    let second = cached_run_id(&cache, || panic!("run ID override was read again"));
+    assert_eq!(first, second);
 }
 
 #[test]
 fn git_sha_uses_agentos_git_sha_when_set() {
-    assert_eq!(
-        run_probe("git_sha", &[("AGENTOS_GIT_SHA", "deadbee")]),
-        "deadbee"
-    );
+    assert_eq!(resolve_git_sha(Some("deadbee".into())), "deadbee");
 }
 
 fn test_observer() -> CommandObserver {
@@ -248,13 +183,10 @@ fn owned_diagnostic_data_preserves_prior_context_when_new_data_is_sparse() {
 
 #[test]
 fn unset_sentry_dsn_disables_sentry_cleanly() {
-    assert_eq!(run_probe("sentry_enabled", &[]), "false");
+    assert!(sentry_reporting::init_sentry_with_dsn("test_command", None).is_none());
 }
 
 #[test]
 fn empty_sentry_dsn_disables_sentry_cleanly() {
-    assert_eq!(
-        run_probe("sentry_enabled", &[("SENTRY_DSN", "   ")]),
-        "false"
-    );
+    assert!(sentry_reporting::init_sentry_with_dsn("test_command", Some("   ")).is_none());
 }
