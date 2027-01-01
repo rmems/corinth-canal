@@ -132,7 +132,7 @@ or a Safetensors directory. Shared crates implement three operations.
   Q8_0, Q5_K, Q6_K and internal IQ3_M_BLOCK decoding. GGUF metadata parsing
   stays local to tolerate unused tensor types. CUDA host registration needs
   the local copy-on-write map. See #232 for the full parser migration.
-- **`cortex-hybrid`** multiplies the normalized embedding by the gate.
+- **`cortex-hybrid`** runs the gate as a linear `Readout` stage.
   The first dense or spiking forward binds an owned f32 matrix in
   `[hidden, active experts]` order (512 KiB at 2048 × 64). GGUF permits a
   prefix of the experts. Safetensors requires the exact count. Stub routing
@@ -168,6 +168,29 @@ Supported families in code today:
 - `LlamaMoe`
 - `Zaya`
 - `Glm4`
+
+### CPU ANN boundary (#273)
+
+| Surface | Decision | Reason |
+| --- | --- | --- |
+| Gate tensor and multiplication | Adopt `ReferenceExecutor` via `AnnExecutor::execute` | The published 0.2 readout implements the same bias-free matrix product as the former direct `try_matmul` call. |
+| Checkpoint layout and input preparation | Retain in Corinth | Gate orientation, active columns, resampling and L2 normalization follow the checkpoint and replay contracts. |
+| MoE policy | Retain the existing split | Cortex's reference backend lacks a `MoeRouter` stage implementation. Corinth owns the state and normalization around hybrid-fusion's top-k selection. |
+| Attention and transformer blocks | Defer | The router consumes an embedding. It executes no decoder block. |
+| Multi-stage execution | Defer to #280 | Capability negotiation and the ANN → SNN → ANN plan belong in hybrid-fusion. |
+
+`Router::compute_gate_scores` hands the executor a CPU f32 row `[1, hidden]`
+and lends it the checkpoint's cached f32 gate `[hidden, active_experts]`.
+The `[1, active_experts]` logits go directly to dense routing or to the
+expert membrane update. The executor is stateless. `Router::reset_state`
+clears expert and hidden membranes while retaining the gate.
+
+The generated GGUF fixture in `test_dense_sim_uses_real_gate_weights` bypasses
+spiking with `DenseSim`. A unit input selects the first gate row exactly.
+The routed hidden value must match the analytic two-expert probability mass
+within `1e-6` absolute error for f32 softmax rounding. Dense repeats and
+first-step replay after a `SpikingSim` reset use exact equality. This checks
+Corinth's router state. Neuromod integration remains a separate experiment.
 
 ### Cloud model metadata
 

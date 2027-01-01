@@ -10,12 +10,12 @@ on:
     - cron: '0 0 * * *'  # Run daily at midnight
 
 concurrency:
-  group: ci-cpu-${{ github.workflow }}-${{ github.ref }}
+  group: ci-cpu-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
-  
+
 jobs:
   cpu-tests-github:
     runs-on: ubuntu-latest
@@ -36,7 +36,7 @@ jobs:
         run: rustup component add rustfmt clippy llvm-tools-preview
 
       - name: Cache Cargo + target
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: "cpu-ci-v1"
           cache-on-failure: true
@@ -67,8 +67,7 @@ jobs:
         # --locked must be on this step: it is the first cargo command that
         # resolves the graph. Without it, clippy repairs a stale Cargo.lock
         # and the later --locked test/check/coverage steps have nothing to
-        # fail on. Fork PRs only run this hosted job (the self-hosted job is
-        # fork-guarded), so this is the lockfile gate they actually get.
+        # fail on. This job enforces the lockfile for every PR.
         run: cargo clippy --all-targets --no-default-features --locked -- -D warnings -A dead_code
 
       - name: Build library (CPU-only)
@@ -116,7 +115,7 @@ jobs:
           echo "ring-only TLS confirmed: ring resolves, aws-lc-rs is absent from the graph."
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-llvm-cov
 
@@ -125,88 +124,9 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: ${{ env.CODECOV_TOKEN != '' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ env.CODECOV_TOKEN }}
           files: lcov.info
           fail_ci_if_error: true
           verbose: true
-
-  cpu-tests-ryzen:
-    name: CPU Heavy (Self-hosted)
-    needs: cpu-tests-github
-    # SECURITY: Fork guard — prevent fork PRs from running on self-hosted runners.
-    # Without this, an attacker could fork the repo, open a PR, and execute
-    # arbitrary code on our self-hosted hardware.
-    if: >-
-      always() && !cancelled() &&
-      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
-    # Any online self-hosted X64 runner registered to this repo can take this
-    # job: ShipOfTheseus (Fedora, Ryzen) or DESKTOP-4E1V5HV (Windows). Labels
-    # are AND-matched, so only labels both runners carry are listed here;
-    # pinning `Linux`/`ryzen` left the job queued whenever Fedora was off.
-    # GPU jobs (gpu-tests.yml) keep their gpu/cuda labels.
-    runs-on: [self-hosted, X64]
-    timeout-minutes: 60
-    # SECURITY: Explicit minimal permissions for self-hosted runner job.
-    permissions:
-      contents: read
-    defaults:
-      run:
-        # Same scripts on both OSes; Windows uses Git for Windows' bash.
-        shell: bash
-    steps:
-      - name: Windows prep (Git Bash on PATH, no CRLF conversion)
-        if: runner.os == 'Windows'
-        # cmd, not powershell: the runner host's execution policy blocks the
-        # temp .ps1 scripts Actions generates.
-        shell: cmd
-        run: |
-          rem The runner service runs as NETWORK SERVICE and may have been started
-          rem before Git for Windows was installed, so put Git (and its bash) on
-          rem PATH explicitly for the bash steps and actions that follow.
-          >>"%GITHUB_PATH%" echo C:\Program Files\Git\cmd
-          >>"%GITHUB_PATH%" echo C:\Program Files\Git\bin
-          rem Git for Windows defaults to core.autocrlf=true; check out byte-exact
-          rem LF sources so source-hash / fixture tests match Linux.
-          >>"%GITHUB_ENV%" echo GIT_CONFIG_COUNT=1
-          >>"%GITHUB_ENV%" echo GIT_CONFIG_KEY_0=core.autocrlf
-          >>"%GITHUB_ENV%" echo GIT_CONFIG_VALUE_0=false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-      - name: Reclaim disk before build
-        run: |
-          set +e -u
-          # GitHub-hosted runners get a fresh filesystem for every job; this
-          # self-hosted one does not, so target/ accumulates across runs until
-          # writes start failing. That is what broke this job on 2026-08-24:
-          # 58 tests failed with Os { code: 122, kind: QuotaExceeded } in the
-          # tempdir setup, and the re-run then failed with cc(1) exiting 1 and
-          # no diagnostics while building aws-lc-sys. Both are out-of-space
-          # signatures, not test failures, so free space before building.
-          #
-          # This step must never be the reason the job fails. Actions runs
-          # Linux `run:` blocks as `bash -e {0}`, so errexit is already on
-          # before the first line — `set +e` here turns it back off, and every
-          # command that can legitimately fail is guarded as well. If the probe
-          # cannot read free space we clean anyway, which is the safe
-          # direction: the cost is a cold rebuild, whereas guessing "plenty of
-          # room" reproduces the out-of-space failure this step prevents.
-          df -Ph . || true
-          avail_kb=$(df -Pk . 2>/dev/null | awk 'NR==2 {print $4}' || true)
-          threshold_kb=$((20 * 1024 * 1024))  # 20 GiB
-          if ! printf '%s' "${avail_kb}" | grep -Eq '^[0-9]+$'; then
-            echo "::warning::Could not determine free space; clearing target/ to be safe."
-            avail_kb=0
-          fi
-          if [ "${avail_kb}" -lt "${threshold_kb}" ]; then
-            echo "::warning::$((avail_kb / 1048576)) GiB free (below 20 GiB); clearing target/ before build."
-            { cargo clean || rm -rf target; } || true
-            df -Ph . || true
-          fi
-      - run: |
-          rustup component add rustfmt clippy
-          cargo test --all-targets --no-default-features --locked

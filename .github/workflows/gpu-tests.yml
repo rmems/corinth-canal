@@ -1,38 +1,51 @@
 name: GPU CUDA Build Validation (13.3 + sm_120)
 on:
-  pull_request:
-    branches:
-      - '**'
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: 'Run CUDA on the self-hosted runner. Enter the full reviewed main commit SHA.'
+        required: true
+        type: string
 
-concurrency:
-  group: gpu-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
-
-# SECURITY: Restrict top-level permissions to read-only.
 permissions:
   contents: read
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify reviewed main commit
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_REPOSITORY" != rmems/corinth-canal ||
+                "$DEFAULT_BRANCH" != main || "$GITHUB_REF" != refs/heads/main ||
+                -z "$REVIEWED_SHA" || "$REVIEWED_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Dispatch rejected. Review the latest main commit in rmems/corinth-canal, then start a new run on main with its full SHA as reviewed_sha."
+            exit 1
+          fi
+
   gpu-tests:
     runs-on: [self-hosted, Linux, X64, cuda-13.3, sm_120, gpu]
     name: GPU CUDA Build Validation
-    # SECURITY: Fork guard — prevent fork PRs from running on self-hosted runners.
-    # Without this, an attacker could fork the repo, modify workflow steps,
-    # open a PR, and execute arbitrary code on our GPU hardware.
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    permissions:
-      contents: read
-      issues: write
-      pull-requests: write
-    
+    needs: preflight
+    if: needs.preflight.result == 'success'
+    concurrency:
+      group: corinth-manual-cuda-${{ needs.preflight.result }}
+      cancel-in-progress: false
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      
+
       - name: Check CUDA Version >= 13.3
         run: |
           CUDA_VERSION=$(nvcc --version | grep -oP 'release \K[0-9.]+' | head -1)
@@ -42,9 +55,9 @@ jobs:
             exit 1
           fi
           echo "✅ CUDA $CUDA_VERSION verified"
-      
+
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
 
       - name: Compile CUDA targets in pinned Ubuntu 22.04 toolchain
         run: |
@@ -76,7 +89,7 @@ jobs:
         # Commit the resulting Cargo.lock diff. Then --locked will succeed.
         # Verified in the fixing session: after update, both commands passed with --locked
         # in fresh docker (no lock error, kernels + checks succeeded).
-      
+
       - name: Install host OpenSSL dev packages
         run: |
           # native-tls (sentry transport / opentelemetry) builds openssl-sys on
@@ -92,6 +105,7 @@ jobs:
           sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y pkg-config libssl-dev
 
       - name: Execute CUDA test suite on the GPU host
+        id: cuda_tests
         run: |
           # The container above validates the pinned 22.04 toolchain but has no
           # device, so it can only compile. The self-hosted runner has the real
@@ -101,21 +115,16 @@ jobs:
           # the step: the point of the runtime guards is that the suite
           # degrades to skipping device tests rather than erroring.
           nvidia-smi --query-gpu=name,driver_version --format=csv,noheader || \
-            echo "nvidia-smi unavailable; device-dependent tests will self-skip"
+            echo "nvidia-smi unavailable"
           cargo test --all-targets --features cuda --locked
 
-      - name: PR Comment on Success/Failure
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - name: Summarize CUDA validation
         if: always()
-        with:
-          script: |
-            const status = '${{ job.status }}';
-            const emoji = status === 'success' ? '✅' : '❌';
-            const title = status === 'success' ? 'GPU CUDA Build Validation Passed' : 'GPU CUDA Build Validation Failed';
-            
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `${emoji} **${title}**\n\nRunner: ShipOfTheseus (RTX 5080)\nValidation: CUDA lib-test compile + example compile in Ubuntu 22.04 / CUDA 13.3 toolchain\nCUDA: 13.3+ (sm_120)\n[View logs](${context.payload.repository.html_url}/actions/runs/${context.runId})`
-            });
+        run: |
+          {
+            echo "Workflow job on $GITHUB_SHA: ${{ job.status }}"
+            echo
+            echo "CUDA test step: ${{ steps.cuda_tests.outcome }}"
+            echo
+            echo "Hardware execution is unverified. Device-dependent tests can self-skip even when the suite passes."
+          } >> "$GITHUB_STEP_SUMMARY"
