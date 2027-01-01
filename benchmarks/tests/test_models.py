@@ -645,7 +645,7 @@ def _recognized_hint_value(value: Any) -> bool:
     normalized = _normalized_value(value)
     if normalized == "custom_artifact" or normalized in _KNOWN_UNSUPPORTED_RUNTIMES:
         return True
-    if normalized not in _FORMAT_NAMES_IN_RUNTIME_TABLE and _backend_from_runtime(normalized):
+    if _backend_from_runtime(normalized) is not None:
         return True
     return _backend_from_artifact(normalized, "") is not None
 
