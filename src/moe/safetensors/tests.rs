@@ -1171,3 +1171,51 @@ fn mapped_extraction_reports_missing_names_and_bad_rows() {
         ));
     });
 }
+
+#[test]
+fn router_probe_validates_safetensors_gate_orientation() {
+    for (shape, valid) in [
+        ([5, 5], false),
+        ([3, 6], false),
+        ([3, 4], false),
+        ([5, 3], true),
+        ([3, 5], true),
+    ] {
+        let dir = temp_dir("gate-orientation");
+        fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["OlmoeForCausalLM"],"hidden_size":3,"num_hidden_layers":1,"num_experts":5,"vocab_size":2}"#,
+        )
+        .unwrap();
+        let gate_bytes = shape[0] * shape[1] * 4;
+        let payload_len = gate_bytes + 2 * 3 * 4;
+        let header = serde_json::json!({
+            "model.layers.0.mlp.gate.weight": {
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [0, gate_bytes]
+            },
+            "model.embed_tokens.weight": {
+                "dtype": "F32",
+                "shape": [2, 3],
+                "data_offsets": [gate_bytes, payload_len]
+            }
+        });
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &header.to_string(),
+            payload_len,
+        );
+
+        let result = crate::moe::Router::probe_model(dir.to_str().unwrap(), None);
+        if valid {
+            let metadata = result.unwrap_or_else(|err| panic!("shape {shape:?}: {err}"));
+            assert_eq!((metadata.hidden_size, metadata.num_experts), (3, 5));
+        } else {
+            assert!(
+                matches!(&result, Err(HybridError::UnsupportedFormat(msg)) if msg.contains("orientation")),
+                "shape {shape:?}: {result:?}"
+            );
+        }
+    }
+}

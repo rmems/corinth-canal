@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Safetensors embedding, gate, and synapse tensor selection.
 
+use super::super::routing::safetensors_gate_shape_matches;
 use super::super::safetensors::{MappedSafetensorsCheckpoint, SafetensorsMetadata};
 use super::family::infer_family_safetensors;
 use super::{ModelAdapter, SynapseSource};
@@ -170,24 +171,21 @@ pub(in crate::moe) fn resolve_safetensors_adapter(
     let token_embedding_tensor = resolve_safetensors_token_embedding(family, checkpoint, path)?;
     let routing_tensor = resolve_safetensors_routing_tensor(family, checkpoint, path)?;
 
-    // Validate routing tensor is rank-2 and exposes enough experts.
-    let routing_info =
+    let (dtype, dims) =
         checkpoint
             .tensor_info(&routing_tensor)
             .ok_or_else(|| HybridError::MissingTensor {
                 name: routing_tensor.clone(),
                 path: path.to_owned(),
             })?;
-    if routing_info.1.len() != 2 {
+    if dims.len() != 2 {
         return Err(HybridError::UnsupportedFormat(format!(
-            "routing tensor '{routing_tensor}' must be rank-2 in '{path}', got dims={:?}",
-            routing_info.1
+            "routing tensor '{routing_tensor}' must be rank-2 in '{path}', got dims={dims:?}"
         )));
     }
-    let routing_experts = routing_info.1[0].min(routing_info.1[1]);
-    if routing_experts < num_experts {
+    if !safetensors_gate_shape_matches(dims, hidden_size, num_experts) {
         return Err(HybridError::UnsupportedFormat(format!(
-            "routing tensor '{routing_tensor}' in '{path}' only exposes {routing_experts} experts, expected at least {num_experts}"
+            "routing tensor '{routing_tensor}' in '{path}' has unsupported orientation {dims:?}, expected [{hidden_size}, {num_experts}] or [{num_experts}, {hidden_size}]"
         )));
     }
 
@@ -196,7 +194,7 @@ pub(in crate::moe) fn resolve_safetensors_adapter(
     // remain synthetic fallback because the GPU synapse loader only
     // supports GGUF-registered tensors today.
     let preferred_gpu_synapse_tensor = Some(routing_tensor.clone());
-    let synapse_source = if matches!(routing_info.0, "INT4" | "I4" | "U4") {
+    let synapse_source = if matches!(dtype, "INT4" | "I4" | "U4") {
         SynapseSource::DequantizedInt4
     } else {
         SynapseSource::SyntheticFallback
