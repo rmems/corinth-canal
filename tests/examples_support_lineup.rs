@@ -113,7 +113,7 @@ fn lineup_env_path_helpers_are_reachable() {
 #[test]
 fn safetensors_lineup_parses_valid_toml() {
     let tmp = unique_temp("safetensors_test", "fixture.toml");
-    let existing_file = unique_temp("st_dummy", "fixture.safetensors");
+    let existing_file = unique_temp("st_dummy", "owner's weights.safetensors");
     std::fs::write(&existing_file, b"test").unwrap();
 
     std::fs::write(
@@ -123,10 +123,10 @@ fn safetensors_lineup_parses_valid_toml() {
 [[model]]
 slug = "test_st_model"
 family = "olmoe"
-path = '{}'
+path = {}
 target = "local"
 "#,
-            existing_file.display()
+            toml::Value::try_from(&existing_file).unwrap()
         ),
     )
     .unwrap();
@@ -316,10 +316,11 @@ fn unique_temp(prefix: &str, suffix: &str) -> PathBuf {
 }
 
 fn write_gguf_lineup(toml: &str) -> (PathBuf, PathBuf) {
-    let checkpoint = unique_temp("gguf_lineup", "present.gguf");
+    let checkpoint = unique_temp("gguf_lineup", "owner's weights.gguf");
     std::fs::write(&checkpoint, b"not-a-real-gguf").unwrap();
     let lineup = unique_temp("gguf_lineup", "lineup.toml");
-    let rendered = toml.replace("{PRESENT}", &checkpoint.display().to_string());
+    let path = toml::Value::try_from(&checkpoint).unwrap();
+    let rendered = toml.replace("{PRESENT}", &path.to_string());
     std::fs::write(&lineup, rendered).unwrap();
     (lineup, checkpoint)
 }
@@ -331,7 +332,7 @@ fn gguf_lineup_skips_missing_checkpoints_without_strict() {
 [[model]]
 slug = "present_model"
 family = "olmoe"
-path = '{PRESENT}'
+path = {PRESENT}
 
 [[model]]
 slug = "missing_model"
@@ -362,7 +363,7 @@ fn gguf_lineup_strict_names_unresolved_slugs() {
 [[model]]
 slug = "present_model"
 family = "olmoe"
-path = '{PRESENT}'
+path = {PRESENT}
 
 [[model]]
 slug = "missing_alpha"
@@ -404,7 +405,7 @@ fn gguf_lineup_strict_succeeds_when_every_entry_resolves() {
 [[model]]
 slug = "only_model"
 family = "olmoe"
-path = '{PRESENT}'
+path = {PRESENT}
 "#,
     );
 
