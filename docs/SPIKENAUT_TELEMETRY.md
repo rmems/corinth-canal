@@ -33,25 +33,25 @@ just spikenaut-smoke tests/fixtures/spikenaut/gpu_sample.jsonl
 TELEMETRY_SOURCE=csv TELEMETRY_CSV_PATH=artifacts/spikenaut_gpu.csv just saaq-csv
 ```
 
-Domain override: `--domain gpu|mining|hft|qubic|state` (default `auto`).
+By default, the first recognizable JSON object selects the domain for the file. To preview the first two of the four mapped rows, specify the GPU domain and write to a separate file. This leaves the full replay CSV intact.
+
+```bash
+cargo run --example spikenaut_ingest --no-default-features -- tests/fixtures/spikenaut/gpu_sample.jsonl artifacts/spikenaut_gpu_preview.csv --domain gpu --limit 2
+```
 
 ## Timestamp policy
 
-Copied from the dataset contract: **never synthesize a wall clock**.
+The fallback for every domain is the zero-based input line number, including blank, malformed and unmapped lines.
 
 | Source | `timestamp_ms` |
 |--------|----------------|
-| GPU (`neuromorphic_data`) | `row_index` (ordinal; the collector emitted no time) |
-| Mining | parsed `timestamp` when it is a datetime; otherwise the 0-based JSONL ordinal. `dynex:919876`-style stamps are not datetimes and stay null in the published JSONL |
-| HFT / Qubic | parsed ISO-8601 (`T` or space separator, optional fractional seconds and `Z`/`±HH:MM`) |
-| v3 state | `ts_utc` (ns → ms) when present; else `step_idx` |
-
-A missing timestamp is an ordinal, never `base + 10s × index`.
+| GPU | `row_index` (capture ordinal) |
+| Mining / HFT / Qubic | Numeric `timestamp` or an ISO datetime (`T` or space separator, optional fractional seconds and `Z`/`±HH:MM`). Mining stamps such as `dynex:919876` use the fallback. |
+| v3 state | `ts_utc` (ns → ms), then `step_idx` |
 
 ## Field mapping
 
-Missing stays missing: a null or absent required channel **drops the row**.
-No `0.0` fill.
+The mapper checks fields inside a `telemetry` envelope as well as top-level fields. It drops rows missing a finite required channel after trying its fallbacks.
 
 ### GPU — `neuromorphic_data.jsonl` / Hub `gpu_telemetry`
 
@@ -60,7 +60,6 @@ channels, so the remaining two slots are the other on-device analogs.
 
 | CSV column | JSONL field | Notes |
 |------------|-------------|--------|
-| `timestamp_ms` | `row_index` | ordinal, not unix time |
 | `gpu_temp_c` | `gpu_temp_c` | measured |
 | `gpu_power_w` | `power_w` | measured |
 | `cpu_tctl_c` | `vram_temp_c` | memory thermal analog |
@@ -73,7 +72,6 @@ Interleaved `qubic_*` columns on this file are **not** mapped here; use the
 
 | CSV column | JSONL field | Notes |
 |------------|-------------|--------|
-| `timestamp_ms` | `timestamp` | real datetimes only |
 | `gpu_temp_c` | `gpu_temp_c` | measured |
 | `gpu_power_w` | `power_w` | measured |
 | `cpu_tctl_c` | `hashrate_mh * 80` | published hashrate is 0–1 |
@@ -88,15 +86,10 @@ a dependency on `Limen-Neural/axon-encoder`. Scales are chosen so a typical
 
 | CSV column | JSONL field | Affine |
 |------------|-------------|--------|
-| `timestamp_ms` | `timestamp` | ISO-8601 |
 | `gpu_temp_c` | `portfolio_value` | identity (~$1 ≈ 1 ° analog) |
 | `gpu_power_w` | `trade_value_usdt * 100` | ~$0.05 ≈ 5 W analog |
 | `cpu_tctl_c` | `70 + cumulative_pnl * 10` | ~0.1 PnL ≈ 1 ° analog |
 | `cpu_package_power_w` | `price_usd / 100` | asset switches spike hard |
-
-A later axon-encoder pass can re-encode the raw HFT columns (rate / delta /
-population) for a different simulator; this adapter only produces valid
-corinth replay CSV.
 
 ### Qubic — `qubic_ticks_snn.jsonl` / Hub `qubic_ticks`
 
@@ -106,7 +99,6 @@ consumed as measurements.
 
 | CSV column | JSONL field | Affine |
 |------------|-------------|--------|
-| `timestamp_ms` | `timestamp` | ISO-8601 |
 | `gpu_temp_c` | `qubic_tick_trace * 100` | population channel A |
 | `gpu_power_w` | `tick_rate * 400` | population channel B |
 | `cpu_tctl_c` | `qubic_tick_trace * 80` | second affine of A |
@@ -118,14 +110,10 @@ When CPU/board collectors are present this is the preferred physical mapping.
 
 | CSV column | JSONL field | Fallback |
 |------------|-------------|----------|
-| `timestamp_ms` | `ts_utc` (ns) | `step_idx` |
 | `gpu_temp_c` | `gpu_temp_c` | — |
 | `gpu_power_w` | `power_w` | — |
 | `cpu_tctl_c` | `cpu_temp_c` | `vram_temp_c` |
 | `cpu_package_power_w` | `board_power_w` | `cpu_util_pct` |
-
-Raw Vault envelopes of the form `{"telemetry": {…}}` are flattened before
-classification.
 
 ## Domain label
 

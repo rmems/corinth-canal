@@ -2,7 +2,6 @@
 //! CLI argument parsing for `spikenaut_ingest`.
 
 use std::ffi::OsString;
-use std::iter::Peekable;
 use std::path::{Component, Path, PathBuf};
 
 use super::domain::SpikenautDomain;
@@ -43,108 +42,32 @@ where
     S: AsRef<str>,
 {
     let mut parsed = RawFlags::default();
-    let mut items = argv.into_iter().peekable();
+    let mut items = argv.into_iter();
     while let Some(raw) = items.next() {
-        apply_token(&mut parsed, raw.as_ref(), &mut items)?;
+        let token = raw.as_ref();
+        match token {
+            "--help" | "-h" => return Err("convert Spikenaut JSONL to canonical replay CSV".into()),
+            "--smoke" => parsed.smoke = true,
+            "--domain" => parsed.domain = flag_value(&mut items, token, parse_domain_flag)?,
+            "--limit" => parsed.limit = Some(flag_value(&mut items, token, parse_limit)?),
+            "--output-root" => parsed.output_root = Some(flag_value(&mut items, token, user_path)?),
+            flag if flag.starts_with('-') => return Err(format!("unknown flag '{flag}'")),
+            path => parsed.positional.push(user_path(path)?),
+        }
     }
     finish_cli(parsed)
 }
 
-fn apply_token<I, S>(
-    parsed: &mut RawFlags,
-    token: &str,
-    items: &mut Peekable<I>,
-) -> Result<(), String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    if token.starts_with('-') {
-        apply_flag(parsed, token, items)
-    } else {
-        parsed.positional.push(user_path(token)?);
-        Ok(())
-    }
-}
-
-fn apply_flag<I, S>(
-    parsed: &mut RawFlags,
+fn flag_value<S: AsRef<str>, T>(
+    items: &mut impl Iterator<Item = S>,
     flag: &str,
-    items: &mut Peekable<I>,
-) -> Result<(), String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    if flag == "--help" || flag == "-h" {
-        return Err("convert Spikenaut JSONL to canonical replay CSV".to_owned());
-    }
-    if flag == "--smoke" {
-        parsed.smoke = true;
-        return Ok(());
-    }
-    apply_valued_flag(parsed, flag, items)
-}
-
-fn apply_valued_flag<I, S>(
-    parsed: &mut RawFlags,
-    flag: &str,
-    items: &mut Peekable<I>,
-) -> Result<(), String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    match flag {
-        "--domain" => set_domain(parsed, items),
-        "--limit" => set_limit(parsed, items),
-        "--output-root" => set_output_root(parsed, items),
-        _ => Err(format!("unknown flag '{flag}'")),
-    }
-}
-
-fn set_domain<I, S>(parsed: &mut RawFlags, items: &mut Peekable<I>) -> Result<(), String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    parsed.domain = parse_domain_flag(&next_value(items, "--domain")?)?;
-    Ok(())
-}
-
-fn set_limit<I, S>(parsed: &mut RawFlags, items: &mut Peekable<I>) -> Result<(), String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    parsed.limit = Some(parse_limit(&next_value(items, "--limit")?)?);
-    Ok(())
-}
-
-fn set_output_root<I, S>(parsed: &mut RawFlags, items: &mut Peekable<I>) -> Result<(), String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    parsed.output_root = Some(user_path(&next_value(items, "--output-root")?)?);
-    Ok(())
-}
-
-fn next_value<I, S>(items: &mut Peekable<I>, flag: &str) -> Result<String, String>
-where
-    I: Iterator<Item = S>,
-    S: AsRef<str>,
-{
-    if items
-        .peek()
-        .is_none_or(|value| value.as_ref().starts_with('-'))
-    {
-        return Err(format!("missing value for {flag}"));
-    }
-    items
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let value = items
         .next()
-        .map(|value| value.as_ref().to_owned())
-        .ok_or_else(|| format!("missing value for {flag}"))
+        .filter(|value| !value.as_ref().starts_with('-'))
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    parse(value.as_ref())
 }
 
 fn parse_domain_flag(value: &str) -> Result<Option<SpikenautDomain>, String> {
@@ -195,12 +118,8 @@ fn resolve_output(positional: &[PathBuf], smoke: bool, output_root: &Path) -> Pa
     if smoke {
         default_smoke_csv(&positional[0], output_root)
     } else {
-        default_output_csv(&positional[0])
+        positional[0].with_extension("csv")
     }
-}
-
-fn default_output_csv(input: &Path) -> PathBuf {
-    input.with_extension("csv")
 }
 
 fn default_smoke_csv(input: &Path, output_root: &Path) -> PathBuf {
@@ -238,7 +157,7 @@ fn user_path(raw: &str) -> Result<PathBuf, String> {
     if raw.is_empty() {
         return Err("empty path".to_owned());
     }
-    if raw.contains('\0') || raw.chars().any(char::is_control) {
+    if raw.chars().any(char::is_control) {
         return Err("path contains control characters".to_owned());
     }
     Ok(PathBuf::from(raw))
