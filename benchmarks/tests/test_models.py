@@ -168,12 +168,22 @@ class TrustRemoteCodeTests(unittest.TestCase):
 
 
 class OptionalBackendTests(unittest.TestCase):
+    def _load_cli_adapter(self):
+        adapter = LlamaCppAdapter({"path": "tiny.gguf"})
+        with (
+            mock.patch.dict(sys.modules, {"llama_cpp": None}),
+            mock.patch("benchmarks.models._resolve_llama_cli", return_value="/opt/llama-cli"),
+        ):
+            adapter.load()
+        return adapter
+
     def test_llama_python_backend_generates_text(self) -> None:
         llama = mock.Mock(return_value={"choices": [{"text": " real answer"}]})
         module = types.SimpleNamespace(Llama=mock.Mock(return_value=llama))
         with mock.patch.dict(sys.modules, {"llama_cpp": module}):
             adapter = LlamaCppAdapter({"path": "tiny.gguf"})
             self.assertEqual(adapter.generate("question"), " real answer")
+            adapter.load()
         module.Llama.assert_called_once_with(
             model_path="tiny.gguf", n_ctx=2048, n_gpu_layers=0, verbose=False
         )
@@ -189,10 +199,7 @@ class OptionalBackendTests(unittest.TestCase):
         )
 
     def test_llama_cli_forwards_top_p_and_honors_timeout(self) -> None:
-        adapter = LlamaCppAdapter({"path": "tiny.gguf"})
-        adapter._loaded = True
-        adapter._mode = "cli"
-        adapter._executable = "/opt/llama-cli"
+        adapter = self._load_cli_adapter()
         completed = mock.Mock(stdout="cli answer\n")
         with mock.patch("benchmarks.models.subprocess.run", return_value=completed) as run:
             text = adapter.generate("prompt", top_p=0.55, timeout=12)
@@ -208,19 +215,13 @@ class OptionalBackendTests(unittest.TestCase):
         self.assertFalse(run.call_args.kwargs["shell"])
 
     def test_llama_cli_empty_stdout_is_not_success(self) -> None:
-        adapter = LlamaCppAdapter({"path": "tiny.gguf"})
-        adapter._loaded = True
-        adapter._mode = "cli"
-        adapter._executable = "/opt/llama-cli"
+        adapter = self._load_cli_adapter()
         with mock.patch("benchmarks.models.subprocess.run", return_value=mock.Mock(stdout="  \n")):
             with self.assertRaisesRegex(RuntimeError, "empty output"):
                 adapter.generate("prompt")
 
     def test_llama_cli_permission_error_is_unavailable(self) -> None:
-        adapter = LlamaCppAdapter({"path": "tiny.gguf"})
-        adapter._loaded = True
-        adapter._mode = "cli"
-        adapter._executable = "/opt/llama-cli"
+        adapter = self._load_cli_adapter()
         with mock.patch("benchmarks.models.subprocess.run", side_effect=PermissionError("denied")):
             with self.assertRaisesRegex(BackendUnavailableError, "not executable"):
                 adapter.generate("prompt")
@@ -262,17 +263,18 @@ class OptionalBackendTests(unittest.TestCase):
                     LlamaCppAdapter({"path": "tiny.gguf"}).load()
 
     def test_vllm_backend_generates_text(self) -> None:
-        class FakeLLM:
-            def __init__(self, **kwargs):
-                pass
-
-            def generate(self, prompts, params, use_tqdm):
-                return [types.SimpleNamespace(outputs=[types.SimpleNamespace(text="answer")])]
-
-        module = types.SimpleNamespace(LLM=FakeLLM, SamplingParams=lambda **kwargs: kwargs)
+        model = mock.Mock(spec=["generate"])
+        model.generate.return_value = [
+            types.SimpleNamespace(outputs=[types.SimpleNamespace(text="answer")])
+        ]
+        module = types.SimpleNamespace(LLM=mock.Mock(return_value=model), SamplingParams=dict)
         with mock.patch.dict(sys.modules, {"vllm": module}):
             adapter = VllmAdapter({"path": "tiny-model"})
             self.assertEqual(adapter.predict("question"), "answer")
+        module.LLM.assert_called_once_with(model="tiny-model")
+        model.generate.assert_called_once_with(
+            ["question"], {"max_tokens": 32, "temperature": 0.0, "top_p": 1.0}, use_tqdm=False
+        )
 
     def test_missing_dependency_is_wrapped(self) -> None:
         with mock.patch("benchmarks.models.shutil.which", return_value=None):
@@ -314,8 +316,7 @@ class DetectBackendProducerShapesTest(unittest.TestCase):
         )
 
     def test_model_adapter_config_format_and_loader_hint(self):
-        # ModelAdapterConfig carries `format` and `loader_hint`; every entry on
-        # disk sets loader_hint to an artifact format, not a runtime name.
+        # ModelAdapterConfig can carry an artifact format in both fields.
         entry = {
             "model_family": "olmoe",
             "model_id_or_local_path": "/models/olmoe",
@@ -429,7 +430,9 @@ class DetectBackendProducerShapesTest(unittest.TestCase):
 
 class HuggingFaceAdapterBehaviourTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.tokenizer = _FakeHfTokenizer(prompt_ids=[11, 12, 13])
+        self.encoding = _FakeEncoding([11, 12, 13])
+        self.tokenizer = mock.Mock(spec=["decode"], return_value=self.encoding)
+        self.tokenizer.decode.return_value = "decoded completion"
         self.model = mock.Mock(spec=["parameters", "generate"])
         self.model.parameters.return_value = iter([types.SimpleNamespace(device="cuda:0")])
         self.model.generate.return_value = [[11, 12, 13, 21, 22]]
@@ -460,9 +463,10 @@ class HuggingFaceAdapterBehaviourTest(unittest.TestCase):
     def test_generate_moves_inputs_to_model_device_and_strips_the_prompt(self):
         text = self._loaded_adapter().generate("question", max_tokens=8)
 
-        self.assertEqual(self.tokenizer.encoded.moved_to, "cuda:0")
-        self.assertEqual(self.tokenizer.decoded, [([21, 22], True)])
-        self.assertEqual(text, "decoded:21,22")
+        self.tokenizer.assert_called_once_with("question", return_tensors="pt")
+        self.assertEqual(self.encoding.moved_to, "cuda:0")
+        self.tokenizer.decode.assert_called_once_with([21, 22], skip_special_tokens=True)
+        self.assertEqual(text, "decoded completion")
         kwargs = self.model.generate.call_args.kwargs
         self.assertEqual(kwargs["max_new_tokens"], 8)
         self.assertEqual(kwargs["input_ids"].ids, [11, 12, 13])
@@ -486,7 +490,7 @@ class HuggingFaceAdapterBehaviourTest(unittest.TestCase):
     def test_generate_skips_device_move_for_a_parameterless_model(self):
         self.model.parameters.return_value = iter(())
         self._loaded_adapter().generate("q")
-        self.assertIsNone(self.tokenizer.encoded.moved_to)
+        self.assertIsNone(self.encoding.moved_to)
 
     def test_unsupported_from_pretrained_options_are_dropped_with_a_warning(self):
         with self.assertWarnsRegex(UserWarning, "not_a_real_option"):
@@ -512,21 +516,6 @@ class _FakeEncoding(dict):
     def to(self, device):
         self.moved_to = device
         return self
-
-
-class _FakeHfTokenizer:
-    def __init__(self, prompt_ids: list[int]) -> None:
-        self.prompt_ids = prompt_ids
-        self.encoded: _FakeEncoding | None = None
-        self.decoded: list[tuple[list[int], bool]] = []
-
-    def __call__(self, prompt, return_tensors):
-        self.encoded = _FakeEncoding(self.prompt_ids)
-        return self.encoded
-
-    def decode(self, ids, skip_special_tokens):
-        self.decoded.append((list(ids), skip_special_tokens))
-        return "decoded:" + ",".join(str(i) for i in ids)
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
