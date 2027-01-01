@@ -193,7 +193,7 @@ dependencies = [
  "cortex-hybrid",
  "cust",
  "dotenvy",
- "engram-parser",
+ "engram-parser 0.3.0 (git+https://github.com/rmems/engram-parser?rev=5228247eb5edd017349d2461eafd2a0b9ced06d6)",
  "hybrid-fusion",
  "libc",
  "memmap2",
@@ -217,7 +217,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "581d27d4050895322c2259bb4684b411b1f3c35b142e7fb0e66ac4eb5523ca48"
 dependencies = [
- "engram-parser",
+ "engram-parser 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "rand 0.10.3",
  "rand_chacha 0.10.1",
  "serde",
@@ -338,6 +338,15 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c9a13eaf087fac461b5e3e2f7fbb7ecddf828e91237bd6a31d58f1232eaff93"
 dependencies = [
+ "safetensors",
+]
+
+[[package]]
+name = "engram-parser"
+version = "0.3.0"
+source = "git+https://github.com/rmems/engram-parser?rev=5228247eb5edd017349d2461eafd2a0b9ced06d6#5228247eb5edd017349d2461eafd2a0b9ced06d6"
+dependencies = [
+ "memmap2",
  "safetensors",
 ]
 
