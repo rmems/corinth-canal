@@ -25,8 +25,8 @@ use self::ggml::{
 use self::ggml::{GGML_TYPE_IQ3_S, GGML_TYPE_Q4_0_4_4, GGUF_MAGIC, GGUF_VERSION};
 pub use self::ggml::{ggml_type_label, synapse_dequant_path_supported};
 use self::routing::{
-    bind_gate, gate_scores, normalize_l2, normalize_to_internal_embedding_dim, resample_embedding,
-    softmax, synthetic_gate_scores,
+    bind_gate, gate_scores, normalize_to_internal_embedding_dim, normalize_voltage,
+    resample_embedding, softmax, synthetic_gate_scores,
 };
 use self::safetensors::MappedSafetensorsCheckpoint;
 use crate::error::{HybridError, Result};
@@ -477,7 +477,7 @@ impl Router {
             )?),
         };
         let mut input = resample_embedding(embedding, width);
-        normalize_l2(&mut input);
+        normalize_voltage(&mut input);
         gate_scores(gate, input)
     }
 

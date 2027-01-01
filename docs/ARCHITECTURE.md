@@ -174,7 +174,7 @@ Supported families in code today:
 | Surface | Decision | Reason |
 | --- | --- | --- |
 | Gate tensor and multiplication | Adopt `ReferenceExecutor` via `AnnExecutor::execute` | The published 0.2 readout implements the same bias-free matrix product as the former direct `try_matmul` call. |
-| Checkpoint layout and input preparation | Retain in Corinth | Gate orientation, active columns, resampling and L2 normalization follow the checkpoint and replay contracts. |
+| Checkpoint layout and input preparation | Retain in Corinth | Gate orientation, active columns, resampling and voltage normalization follow the checkpoint and replay contracts. L2 remains default; the `saaq-divisive-normalization` feature selects local Gaussian DN. |
 | MoE policy | Retain the existing split | Cortex's reference backend lacks a `MoeRouter` stage implementation. Corinth owns the state and normalization around hybrid-fusion's top-k selection. |
 | Attention and transformer blocks | Defer | The router consumes an embedding. It executes no decoder block. |
 | Multi-stage execution | Defer to #280 | Capability negotiation and the ANN → SNN → ANN plan belong in hybrid-fusion. |

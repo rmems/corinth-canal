@@ -14,7 +14,7 @@ fn cargo_features_match_the_documented_build_contract() {
 
     assert_eq!(
         features.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["cuda", "default", "gpu-stub"]
+        ["cuda", "default", "gpu-stub", "saaq-divisive-normalization"]
     );
     assert_eq!(features["default"][0].as_str(), Some("cuda"));
     assert_eq!(features["cuda"][0].as_str(), Some("dep:cust"));
@@ -27,6 +27,12 @@ fn cargo_features_match_the_documented_build_contract() {
         "Myelin CUDA would force nvcc in gpu-stub builds"
     );
     assert_eq!(features["gpu-stub"][0].as_str(), Some("cuda"));
+    assert!(
+        features["saaq-divisive-normalization"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // The offline source lookup must track the same pin without bringing in
     // Corinth's dev-dependencies on a fresh library build.

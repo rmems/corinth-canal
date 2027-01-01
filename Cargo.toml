@@ -64,6 +64,7 @@ serde_json = "1"
 default = ["cuda"]
 cuda = ["dep:cust", "dep:myelin-accelerator"]
 gpu-stub = ["cuda"]
+saaq-divisive-normalization = []
 [[example]]
 name = "gpu_smoke_test"
 required-features = ["cuda"]
