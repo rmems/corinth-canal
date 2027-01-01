@@ -60,52 +60,12 @@ spikenaut-smoke $IN:
 saaq:
     cargo run --release --example saaq_latent_calibration
 
-# Phases: synthetic baseline, csv replay baseline.
-# Reads LINEUP_CONFIG and TELEMETRY_CSV_PATH from .env.local.
-#
-# Both are REQUIRED, and both are checked before phase 1 so a misconfigured
-# campaign fails immediately rather than after a full run:
-#
-#   LINEUP_CONFIG      A baseline campaign has to pin its model set, or the
-#                      two phases are not comparable. It must not be defaulted
-#                      either: naming a missing file is a hard error
-#                      (config.rs::resolve_validation_models), and leaving it
-#                      unset falls through to autodiscovery, whose candidate
-#                      list includes the dense `glm46v_flash_q8_0` — which
-#                      aborts the sweep on missing `expert_count`
-#                      (adapter.rs:201). Copy
-#                      configs/local_gguf_lineup.template.toml and point at it.
-#   TELEMETRY_CSV_PATH Phase 2 sets TELEMETRY_SOURCE=csv, but a CSV the runner
-#                      cannot use makes it degrade to synthetic telemetry,
-#                      turning this into a synthetic-vs-synthetic comparison
-#                      that still reports success. The preflight approximates
-#                      parse_telemetry_csv_data_line: header compared after
-#                      trimming (so CRLF passes, as the Rust loader accepts
-#                      it), and at least one row of 5 fields shaped like a
-#                      u64 timestamp and 4 decimal numbers.
-#
-#                      It is an approximation on purpose, and cannot be made
-#                      exact: awk computes in C doubles while
-#                      parse_finite_f32 parses f32, so 1e39 and 3.5e38 are
-#                      finite here and infinite there. Likewise a timestamp
-#                      past u64::MAX passes here and overflows in Rust. This
-#                      catches the misconfigurations that actually happen —
-#                      wrong file, truncated export, empty placeholder,
-#                      mismatched header — and does not claim more. Exhaustive
-#                      agreement needs the Rust parser itself, i.e. a strict
-#                      mode in resolve_telemetry_from, not more shell.
-#
-# Full SAAQ 1.5 MoE baseline campaign (2 phases x REPEAT_COUNT runs per model).
-# Both phases set LINEUP_STRICT=1 so a declared-but-missing checkpoint aborts
-# instead of silently shrinking the model set between phases.
-# The usable-row count comes from `validate_local_saaq --count-usable-rows`,
-# i.e. the same loader the runner replays with, so rows a shell numeric test
-# would accept but the loader rejects (f32 overflow such as 1e39) are not
-# counted toward the TICKS preflight (RM-1449).
+# Run two baselines with the same strict lineup, first synthetic and then CSV.
+# Before either run, the replay loader checks the CSV header and counts usable
+# rows so TICKS cannot force the second run to wrap around.
 saaq-campaign:
     @[ -n "${LINEUP_CONFIG:-}" ] && [ -f "${LINEUP_CONFIG}" ] || { echo "error: saaq-campaign requires LINEUP_CONFIG to name an existing lineup. A baseline campaign must pin its model set, and autodiscovery includes the dense glm46v_flash_q8_0, which aborts the sweep on missing expert_count. Copy configs/local_gguf_lineup.template.toml and set LINEUP_CONFIG in .env.local." >&2; exit 1; }
     @[ -n "${TELEMETRY_CSV_PATH:-}" ] && [ -f "${TELEMETRY_CSV_PATH}" ] || { echo "error: phase 2/2 needs TELEMETRY_CSV_PATH to point at an existing CSV. Without it the runner degrades to synthetic telemetry (stamped synthetic_fallback) and this campaign would compare synthetic against synthetic." >&2; exit 1; }
-    @head -n1 "${TELEMETRY_CSV_PATH}" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -qx 'timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w' || { echo "error: TELEMETRY_CSV_PATH header is not the canonical schema (timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w)." >&2; exit 1; }
     @rows=$(cargo run -q --example validate_local_saaq --no-default-features -- --count-usable-rows "${TELEMETRY_CSV_PATH}") || exit 1; \
     [ "$rows" -gt 0 ] 2>/dev/null || { echo "error: TELEMETRY_CSV_PATH contains no usable row (needs 5 fields: u64 timestamp + 4 finite f32). Every row is blank or malformed, so the runner would skip them all and degrade to synthetic." >&2; exit 1; }; \
     ticks="${TICKS:-}"; ticks="${ticks#+}"; case "$ticks" in ''|*[!0-9]*) ticks=512;; esac; \

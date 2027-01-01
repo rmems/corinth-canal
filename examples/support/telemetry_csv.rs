@@ -4,7 +4,7 @@
 //! Self-contained (public `corinth_canal` types + `std` only) so integration
 //! tests can `#[path]`-include this file under `--no-default-features`.
 
-use std::io::Error;
+use std::io::{BufRead, BufReader, Error};
 use std::path::{Path, PathBuf};
 
 /// Default is [`TelemetrySource::Synthetic`] so a fresh clone never silently
@@ -66,15 +66,30 @@ pub fn load_csv_telemetry_rows(
 fn load_csv_telemetry_rows_counted(
     path: &Path,
 ) -> Result<(Vec<corinth_canal::TelemetrySnapshot>, usize), Box<dyn std::error::Error>> {
-    let contents = std::fs::read_to_string(path).map_err(|error| {
+    let read_error = |error: Error| {
         Error::other(format!(
             "telemetry CSV '{}' could not be read: {error}",
             path.display()
         ))
-    })?;
-    let mut lines = contents.lines();
-    validate_telemetry_csv_header(path, lines.next())?;
-    let (rows, skipped) = collect_telemetry_csv_rows(lines);
+    };
+    let mut reader = BufReader::new(std::fs::File::open(path).map_err(read_error)?);
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line).map_err(read_error)?;
+    validate_telemetry_csv_header(path, (bytes != 0).then_some(line.as_str()))?;
+
+    let mut rows = Vec::new();
+    let mut skipped = 0usize;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(read_error)? == 0 {
+            break;
+        }
+        match parse_telemetry_csv_data_line(&line) {
+            ParseDataLine::Empty => {}
+            ParseDataLine::Ok(snap) => rows.push(snap),
+            ParseDataLine::Malformed => skipped += 1,
+        }
+    }
     if skipped > 0 {
         eprintln!(
             "load_csv_telemetry_rows: skipped {skipped} malformed row(s) in '{}'",
@@ -82,21 +97,6 @@ fn load_csv_telemetry_rows_counted(
         );
     }
     Ok((rows, skipped))
-}
-
-fn collect_telemetry_csv_rows<'a>(
-    lines: impl Iterator<Item = &'a str>,
-) -> (Vec<corinth_canal::TelemetrySnapshot>, usize) {
-    let mut rows = Vec::new();
-    let mut skipped = 0usize;
-    for raw_line in lines {
-        match parse_telemetry_csv_data_line(raw_line) {
-            ParseDataLine::Empty => {}
-            ParseDataLine::Ok(snap) => rows.push(snap),
-            ParseDataLine::Malformed => skipped += 1,
-        }
-    }
-    (rows, skipped)
 }
 
 fn validate_telemetry_csv_header(

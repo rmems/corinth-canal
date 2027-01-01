@@ -48,11 +48,21 @@ fn campaign_receives_only_the_usable_row_count() {
         String::from_utf8_lossy(&valid.stderr)
     );
     assert_eq!(valid.stdout, b"2\n");
-    fs::write(&csv, "wrong header\n").unwrap();
+    // An invalid UTF-8 body must not mask the schema error during preflight.
+    fs::write(&csv, b"wrong header\n\xff").unwrap();
     let invalid = count();
     assert_eq!(invalid.status.code(), Some(1));
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("header mismatch"));
+    fs::write(
+        &csv,
+        b"timestamp_ms,gpu_temp_c,gpu_power_w,cpu_tctl_c,cpu_package_power_w\r\n1,20,30,40,50\n\xff",
+    )
+    .unwrap();
+    let unreadable = count();
+    assert_eq!(unreadable.status.code(), Some(1));
+    assert!(unreadable.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unreadable.stderr).contains("could not be read"));
     fs::remove_file(csv).unwrap();
 }
 
