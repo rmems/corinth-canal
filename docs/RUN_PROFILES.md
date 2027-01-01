@@ -145,10 +145,11 @@ Systems, Nsight Compute, and DCGM commands, lives in `docs/CUDA_VALIDATION.md`.
 | Probe preferred synapse tensor selection only | `just synapse-diag` |
 | Same probe, fail the process on any row error | `just synapse-diag-strict` |
 
-The CUDA example probes each checkpoint without running SAAQ ticks. For one
-GGUF, set `CHECKPOINT_PATH` and clear both `LINEUP_CONFIG` and
-`SAFETENSORS_LINEUP_CONFIG` in the shell and `.env.local`. For a GGUF lineup,
-set `LINEUP_CONFIG` and `LINEUP_STRICT=1` to require every declared path.
+The CUDA example probes each checkpoint without running SAAQ ticks. For either
+GGUF mode, clear `SAFETENSORS_LINEUP_CONFIG` and `CLOUD_LINEUP_CONFIG` in the
+shell and `.env.local` to skip their startup checks. For one checkpoint, also
+clear `LINEUP_CONFIG` and set `CHECKPOINT_PATH`. For a lineup, set
+`LINEUP_CONFIG` and `LINEUP_STRICT=1` to require every declared path.
 It reports the file's family, architecture, and quantization alongside the
 selected tensor's type, dimensions, and [synapse source](ARCHITECTURE.md#model-loading-and-routing-bridge).
 A mixed-quant GGUF can select a different type than its filename suggests.
