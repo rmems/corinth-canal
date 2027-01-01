@@ -15,7 +15,8 @@ exclude = ["benchmarks/**", "pyproject.toml"]
 cortex-hybrid = "0.2"
 engram-parser = { version = "0.3", default-features = false }
 hybrid-fusion = { version = "0.4", default-features = false }
-neuromod = "0.8"
+# Requalify the bit-exact GIF fixture when updating Neuromod.
+neuromod = "=0.8.0"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 cust = { version = "0.3.2", optional = true }
