@@ -181,6 +181,9 @@ class OptionalBackendTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"llama_cpp": module}):
             adapter = LlamaCppAdapter({"path": "tiny.gguf"})
             self.assertEqual(adapter.generate("question"), " real answer")
+        module.Llama.assert_called_once_with(
+            model_path="tiny.gguf", n_ctx=2048, n_gpu_layers=0, verbose=False
+        )
 
     def test_llama_python_forwards_top_p(self) -> None:
         llama = mock.Mock(return_value={"choices": [{"text": "sampled"}]})
