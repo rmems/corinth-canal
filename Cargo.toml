@@ -65,6 +65,10 @@ default = ["cuda"]
 cuda = ["dep:cust", "dep:myelin-accelerator"]
 gpu-stub = ["cuda"]
 [[example]]
+name = "summarize_local_saaq"
+test = true
+
+[[example]]
 name = "gpu_smoke_test"
 required-features = ["cuda"]
 

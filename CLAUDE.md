@@ -41,40 +41,24 @@ Coverage mirrors CI with `cargo llvm-cov --lib --no-default-features --locked --
 
 ## Running the research loop
 
-`RunConfig`-based examples read config from env (`.env.local`, auto-loaded via `dotenvy`; copy from `.env.example`, which documents every key). `validate_matrix`, `validate_local_saaq`, `summarize_local_saaq`, and `safetensors_manifest` take positional arguments; `csv_replay` requires a positional CSV path and also reads its remaining configuration from env; `spikenaut_ingest` takes a JSONL path (optional CSV out, `--smoke`). Recipes in `justfile`:
+`RunConfig`-based examples read config from env (`.env.local`, auto-loaded via `dotenvy`; copy from `.env.example`, which documents every key). `validate_matrix`, `validate_local_saaq`, `summarize_local_saaq`, and `safetensors_manifest` take positional arguments; `csv_replay` requires a positional CSV path and also reads its remaining configuration from env; `spikenaut_ingest` takes a JSONL path (optional CSV out, `--smoke`).
 
 ```bash
-just saaq                          # primary SAAQ latent calibration loop
-TELEMETRY_CSV_PATH=/path just saaq-csv   # forces TELEMETRY_SOURCE=csv (defaults to ./telemetry.csv)
-just saaq-campaign                 # 2-phase synthetic + csv baseline campaign
-CHECKPOINT_PATH=/path/model.gguf just smoke   # direct GPU temporal smoke path
-just synapse-diag                  # print preferred GPU synapse tensor + ggml_type per model
-just synapse-diag-strict           # same probe; non-zero if any row has error (or none run)
 just replay /path/telemetry.csv
 just spikenaut-ingest /path/in.jsonl [/path/out.csv]
 just spikenaut-smoke /path/in.jsonl
-just clean-artifacts
 ```
 
-`docs/RUN_PROFILES.md` is the table of blessed `(example, telemetry source, SAAQ rule)` tuples — anything absent from it is experimental. `docs/CUDA_VALIDATION.md` holds the Tier 0–5 sanitizer/Nsight/DCGM ladder.
+See [justfile](justfile) for the full recipe list,
+[run profiles](docs/RUN_PROFILES.md) for supported combinations, and
+[CUDA validation](docs/CUDA_VALIDATION.md) for hardware checks.
 
 ## Architecture
 
 The crate is deliberately a **single crate** (see `AGENTS.md`); do not extract modules into `rmems-*` crates. `docs/MODULE_STATUS.md` + `manifests/proven_components.toml` track each module's promotion readiness, `docs/PROMOTION_RULES.md` the rules.
 
-Pipeline (telemetry projection and the temporal loop have CPU and GPU counterparts; Projector, Router, and SAAQ calibration currently run on the CPU):
-
-```text
-TelemetrySnapshot  →  TelemetryEncoder (CPU) / project_snapshot_current (GPU)
-  → ternary events [i8; 4]
-  → SignedSplitBankBridge (CPU) / GPU input_spikes
-  → SparseGifHiddenLayer (CPU) / gif_step_weighted_tick (GPU)
-  → Projector → embedding [EMBEDDING_DIM = 2048]
-  → Router → expert_weights + selected_experts + routed hidden state
-  → SAAQ latent calibration / telemetry export
-```
-
-Reading order: `src/lib.rs` (exported surface) → `src/model/mod.rs` before `core.rs`/`temporal.rs` → `src/moe/mod.rs` before `adapter.rs`/`gguf/`/`routing.rs` → `examples/saaq_latent_calibration.rs` as the research entrypoint. `docs/ARCHITECTURE.md` is the long-form version of this section.
+Follow the entry order in [AGENTS.md](AGENTS.md). The
+[architecture guide](docs/ARCHITECTURE.md) describes the CPU and GPU paths.
 
 Module boundaries worth knowing before editing:
 
@@ -130,6 +114,8 @@ Per-run artifacts land under `VALIDATION_OUTPUT_ROOT` (default `./artifacts`): `
 
 ## CI
 
-GitHub Actions is primary: `ci.yml` (CPU — fmt, clippy `--locked`, `cargo test --lib --no-default-features --locked`, `cargo check --examples --locked`, llvm-cov → Codecov; then a self-hosted Ryzen job with a fork guard), `gpu-tests.yml` (CUDA ≥ 13.3 / sm_120 build validation), `sentry-release.yml`, `snyk-security.yml`. `scripts/*` is gitignored by design, so CI checkouts do not contain it.
+See [hosted CI](.github/workflows/ci.yml) and the manual
+[CPU](.github/workflows/cpu-heavy.yml) and [GPU](.github/workflows/gpu-tests.yml)
+workflow definitions for the current gates.
 
-Note the split in test scope: the hosted job runs only `--lib`, so `tests/` and example-target tests are exercised solely by the Ryzen job (`cargo test --all-targets --no-default-features --locked`), which is skipped for fork PRs. Run `--all-targets` locally before pushing rather than trusting the hosted job.
+Hosted Rust tests run with `--lib`. Exercise integration and example targets locally with `cargo test --all-targets --no-default-features --locked`.

@@ -209,25 +209,20 @@ def _llama_cli_timeout(
     manifest ``max_runtime_minutes`` (converted to seconds). Otherwise
     :data:`_DEFAULT_LLAMA_CLI_TIMEOUT_S` (600s).
     """
+    name = "timeout"
     if "timeout" in generation:
         raw = generation["timeout"]
-        name = "timeout"
     elif "timeout" in options:
         raw = options["timeout"]
-        name = "timeout"
     else:
         raw = _field(manifest, "max_runtime_minutes")
         if raw in (None, ""):
             return _DEFAULT_LLAMA_CLI_TIMEOUT_S
         name = "max_runtime_minutes"
-        timeout = _require_finite_float(raw, name) * 60.0
-        if timeout <= 0:
-            raise ValueError(f"{name} must be > 0, got {raw!r}")
-        return timeout
     timeout = _require_finite_float(raw, name)
     if timeout <= 0:
         raise ValueError(f"{name} must be > 0, got {raw!r}")
-    return timeout
+    return timeout * 60.0 if name == "max_runtime_minutes" else timeout
 
 
 class ModelAdapter(ABC):
