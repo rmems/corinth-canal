@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 use crate::telemetry::TelemetryEncoder;
 use crate::types::TelemetrySnapshot;
+use neuromod::GifParams;
 
 pub const FUNNEL_INPUT_NEURONS: usize = 2048;
 pub const FUNNEL_HIDDEN_NEURONS: usize = 2048;
@@ -77,12 +78,6 @@ pub struct SparseGifHiddenLayer {
     weight_values: Vec<[f32; GIF_FAN_IN]>,
     membrane: Vec<f32>,
     adaptation: Vec<f32>,
-    leak: f32,
-    drive_scale: f32,
-    threshold_base: f32,
-    adaptation_scale: f32,
-    adaptation_decay: f32,
-    reset_ratio: f32,
 }
 
 impl SparseGifHiddenLayer {
@@ -125,12 +120,6 @@ impl SparseGifHiddenLayer {
             weight_values,
             membrane: vec![0.0; FUNNEL_HIDDEN_NEURONS],
             adaptation: vec![0.0; FUNNEL_HIDDEN_NEURONS],
-            leak: 0.92,
-            drive_scale: 0.75,
-            threshold_base: 0.65,
-            adaptation_scale: 0.22,
-            adaptation_decay: 0.94,
-            reset_ratio: 0.35,
         }
     }
 
@@ -138,6 +127,7 @@ impl SparseGifHiddenLayer {
         &mut self,
         input_spike_train: &[Vec<usize>],
     ) -> (Vec<Vec<usize>>, Vec<f32>, Vec<f32>) {
+        let params = GifParams::default();
         let mut spike_train = Vec::with_capacity(input_spike_train.len());
         let mut active = [false; FUNNEL_INPUT_NEURONS];
 
@@ -151,8 +141,6 @@ impl SparseGifHiddenLayer {
 
             let mut step_spikes = Vec::new();
             for hidden in 0..FUNNEL_HIDDEN_NEURONS {
-                self.adaptation[hidden] *= self.adaptation_decay;
-
                 let mut drive = 0.0f32;
                 let indices = &self.weight_indices[hidden];
                 let values = &self.weight_values[hidden];
@@ -162,16 +150,11 @@ impl SparseGifHiddenLayer {
                     }
                 }
 
-                self.membrane[hidden] = self.membrane[hidden] * self.leak
-                    + drive * self.drive_scale
-                    - self.adaptation[hidden] * 0.05;
-
-                let threshold =
-                    self.threshold_base + self.adaptation[hidden] * self.adaptation_scale;
-                if self.membrane[hidden] >= threshold {
+                let membrane = &mut self.membrane[hidden];
+                let adaptation = &mut self.adaptation[hidden];
+                params.integrate(membrane, adaptation, drive);
+                if params.check_for_spike(membrane, adaptation) {
                     step_spikes.push(hidden);
-                    self.membrane[hidden] -= threshold * self.reset_ratio;
-                    self.adaptation[hidden] += 1.0;
                 }
             }
 
@@ -181,7 +164,7 @@ impl SparseGifHiddenLayer {
         let potentials = self
             .membrane
             .iter()
-            .map(|value| (value / (self.threshold_base * 2.0)).clamp(0.0, 1.0))
+            .map(|value| (value / (params.base_threshold * 2.0)).clamp(0.0, 1.0))
             .collect();
 
         (spike_train, potentials, vec![0.0; GIF_IZ_NEURONS])
